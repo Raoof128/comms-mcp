@@ -51,7 +51,11 @@ IG_CODES: Mapping[tuple[int, int | str | None], tuple[ResultKind, str | None]] =
         (36001, 2207005): _INVALID,
         (36003, 2207009): _INVALID,
         (36004, 2207010): _INVALID,
+        (10, 2534022): (_P, "WINDOW_CLOSED"),
         # standard Graph codes, any subcode (gate GI-5 confirms the real values)
+        (3, None): (_P, "NOT_AUTHORIZED"),
+        (10, None): (_P, "NOT_AUTHORIZED"),
+        (200, None): (_P, "NOT_AUTHORIZED"),
         (190, None): (_T, "CREDENTIAL"),
         (4, None): (_T, "RATE_LIMITED"),
         (17, None): (_T, "RATE_LIMITED"),
@@ -75,6 +79,8 @@ def _lookup(code: Any, subcode: Any) -> tuple[ResultKind, str | None]:
         return _U, None
     if (code, subcode) in IG_CODES:
         return IG_CODES[(code, subcode)]
+    if code == 100 and subcode is None:
+        return _INVALID  # Graph's "invalid parameter"; with a subcode no table names, unknown
     return IG_CODES.get((code, None), (_U, None))
 
 

@@ -19,6 +19,7 @@ from comms.core.credentials import CredentialCheckFailed, revoke_credential, rot
 from comms.core.keys.purposes import purpose_of
 from comms.core.keys.slots import KeySlotError
 from comms.runtime.operator.context import OperatorContext, OperatorHandler
+from comms.runtime.operator.instagram import token_replaced
 from comms.runtime.proofs import CredentialProofFailed
 
 __all__ = ["CREDENTIAL_HANDLERS"]
@@ -62,6 +63,7 @@ def _set(ctx: OperatorContext, args: dict[str, Any]) -> dict[str, Any]:
     except CredentialCheckFailed:
         reason = failure[0] if failure else "the provider did not accept it"
         raise ValueError(f"the credential was not activated: {reason}") from None
+    token_replaced(ctx, purpose)  # an Instagram account's token: its expiry moves with it
     return {"purpose": purpose, "version": version, "reloaded": _reloaded(ctx)}
 
 

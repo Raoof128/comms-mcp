@@ -52,10 +52,25 @@ _OPERATIONS: Mapping[str, Mapping[str, C]] = {
 }
 
 
+OPTIONS = ("format", "silent", "link_preview")  # how a Telegram message is dressed (R-CAT1)
+
+
 def _text(text: object) -> str:
     if not isinstance(text, str) or not text.strip() or len(text) > _TEXT_MAX:
         raise CommsError("INVALID_ARGUMENT")
     return text
+
+
+def _options(
+    targets: Mapping[str, ProviderTarget],
+    options: Mapping[str, Any] | None,
+    topic: str | None = None,
+) -> dict[str, Any]:
+    """The options given, for Telegram only: WhatsApp has none of them."""
+    given = dict(options or {})
+    if (given or topic is not None) and transport_of(targets) != "telegram":
+        raise CommsError("INVALID_ARGUMENT")
+    return given
 
 
 class MessageService:
@@ -80,12 +95,21 @@ class MessageService:
         *,
         actor: str | None = None,
         reply_to: str | None = None,
+        topic: str | None = None,
+        options: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        """``options`` (``OPTIONS``) and ``topic`` dress a Telegram message (R-CAT1)."""
         tool = "message.send" if reply_to is None else "message.reply"
-        objects = {} if reply_to is None else {("message", "reply_to_message_id"): reply_to}
+        dress = _options(targets, options, topic)
+        objects: dict[tuple[str, str], object] = {}
+        if reply_to is not None:
+            objects["message", "reply_to_message_id"] = reply_to
+        if topic is not None:
+            objects["topic", "message_thread_id"] = topic
         chosen, outcome = self._run(
-            ctx, tool, targets, {"text": _text(text)}, request_id, actor, objects, "message"
-        )
+            ctx, tool, targets, {"text": _text(text), **dress}, request_id, actor, objects,
+            "message",
+        )  # fmt: skip
         return {**self._head(group, tool, chosen, outcome), "message": _made(outcome)}
 
     def edit(
@@ -98,12 +122,13 @@ class MessageService:
         request_id: str,
         *,
         actor: str | None = None,
+        options: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         chosen, outcome = self._run(
             ctx,
             "message.edit",
             targets,
-            {"text": _text(text)},
+            {"text": _text(text), **_options(targets, options)},
             request_id,
             actor,
             {_MESSAGE: message},
@@ -208,6 +233,8 @@ class MessageService:
         mime: str | None = None,
         media: str | None = None,
         actor: str | None = None,
+        topic: str | None = None,
+        options: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """A47 (H4): a photo or a document to a group. A held ``med_`` is sent by the actor
         that holds it and never as another kind (Gf5); bytes reach the adapter only, and the
@@ -215,10 +242,12 @@ class MessageService:
         check_send_media(kind, caption)
         if (data is None) == (media is None):
             raise CommsError("INVALID_ARGUMENT")
-        args: dict[str, Any] = {"kind": kind}
+        args: dict[str, Any] = {"kind": kind, **_options(targets, options, topic)}
         if caption:
             args["caption"] = caption
         objects: dict[tuple[str, str], object] = {}
+        if topic is not None:
+            objects["topic", "message_thread_id"] = topic
         if data is not None:
             args.update(data=data, mime=mime)
         else:
@@ -230,7 +259,8 @@ class MessageService:
             facts = media_facts(self._writes.conn, str(media))
             if facts is not None and facts["kind"] != kind:
                 raise CommsError("INVALID_ARGUMENT")  # a file never changes kind on resend
-            actor, objects = found.actor, {("media", "media_id"): media}
+            actor = found.actor
+            objects["media", "media_id"] = media
         chosen, outcome = self._run(
             ctx, "message.send_media", targets, args, request_id, actor, objects, "message"
         )

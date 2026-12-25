@@ -3,8 +3,8 @@ calls it. It lives in ``runtime`` because it composes the transport with comms s
 only ``runtime`` may import both.
 
 A read resolves the account (by alias, else ``instagram.default``), checks its identity once per
-daemon lifetime (4.5), checks the capability, and calls Meta through the account's
-``GraphIgApi``. Every provider id becomes an opaque ref; every text is untrusted. A page's Meta
+daemon lifetime (4.5; ``whoami`` on every call), checks the capability, and calls Meta through
+the account's ``GraphIgApi``. Every provider id becomes an opaque ref; every text is untrusted. A page's Meta
 cursor becomes a client-bound ``cur_`` through ``ContextHandles``, with the ``iga_`` as the
 handle's target and ``instagram`` as its actor (R-IG2, D9), so a cursor from one tool, client,
 account or epoch never reads another. Nothing is persisted but the refs.
@@ -29,37 +29,45 @@ from comms.services.handles import ContextHandles
 from comms.services.mutations import CallContext, MutationExecutor
 from comms.transports.instagram import insights, store
 from comms.transports.instagram.accounts import ACTOR, AccountRuntime, InstagramAccounts
+from comms.transports.instagram.admin import check_dm
 from comms.transports.instagram.classify import graph_read
-from comms.transports.instagram.comments import COMMENT_FIELDS, comment_item
+from comms.transports.instagram.comments import COMMENT_FIELDS, comment_items
+from comms.transports.instagram.layout import laid_out, spacing
 from comms.transports.instagram.media import (
     MEDIA_FIELDS,
     count,
+    media_children,
     media_created,
     media_item,
+    media_items,
+    node_read,
     page_of,
     profile,
 )
 from comms.transports.instagram.messages import (
+    PRIVATE_REPLY_WINDOW,
     Throttle,
     conversation_id,
     conversation_items,
+    instant,
     message_items,
-    window_open,
+    window_state,
 )
 from comms.transports.instagram.publish import (
     CONTAINER_BUDGET,
     LEDGER_KIND,
+    MEDIA_UNKNOWN,
     Publisher,
     caption_counts,
     check_carousel,
     check_container,
+    container_status,
     quota,
 )
 
 __all__ = ["InstagramService"]
 
 _PAGE = 25
-_WINDOW_LOOKBACK = 5  # the newest messages the window check reads (D-I8)
 
 
 class InstagramService:
@@ -85,10 +93,12 @@ class InstagramService:
 
     # -- shared --------------------------------------------------------------------------------
 
-    def _read(self, alias: object, capability: C) -> tuple[AccountRuntime, str]:
+    def _read(
+        self, alias: object, capability: C, *, fresh: bool = False
+    ) -> tuple[AccountRuntime, str]:
         """The account a read names, its live username, and the capability's state."""
         runtime = self._accounts.resolve(alias, for_write=False)
-        username = self._accounts.username(runtime)
+        username = self._accounts.username(runtime, fresh=fresh)
         state = self._capability.state(ACTOR, runtime.target(), capability)
         if state is not S.AVAILABLE:
             raise CommsError(STATE_CODE[state])
@@ -170,7 +180,7 @@ class InstagramService:
         return {"accounts": accounts, "default": self._accounts.settings.default}
 
     def whoami(self, args: Mapping[str, Any]) -> dict[str, Any]:
-        runtime, username = self._read(args.get("account"), C.PROFILE_READ)
+        runtime, username = self._read(args.get("account"), C.PROFILE_READ, fresh=True)
         row = store.account_by_ref(self._conn, runtime.ref)
         return {**self._head(runtime, username), "identity_checked": True,
                 "token_expires_at": row.expires_at if row else None}  # fmt: skip
@@ -185,45 +195,31 @@ class InstagramService:
     def _fields(self) -> str:
         return MEDIA_FIELDS + (",caption" if self._accounts.settings.caption else "")
 
-    def media_list(self, client: str, args: Mapping[str, Any]) -> dict[str, Any]:
-        runtime, username = self._read(args.get("account"), C.MEDIA_LIST)
+    def _media_page(
+        self, client: str, args: Mapping[str, Any], kind: str, capability: C, edge: str,
+        *, node: str | None = None,
+    ) -> dict[str, Any]:  # fmt: skip
+        """A page of media from ``GET /<node>/<edge>`` (the node is the account's id unless
+        named)."""
+        runtime, username = self._read(args.get("account"), capability)
         limit = str(args.get("limit", _PAGE))
 
         def call(after: str | None) -> Any:
-            params = {
-                "fields": self._fields(),
-                "limit": limit,
-                **({"after": after} if after else {}),
-            }
-            return runtime.api.get("me", "media", params=params)
+            params = {"fields": self._fields(), "limit": limit,
+                      **({"after": after} if after else {})}  # fmt: skip
+            return runtime.api.get(node or runtime.user_id, edge, params=params)
 
-        data, token = self._page(client, "media_list", runtime, args, call)
-        now = self._clock()
-        items = [
-            media_item(self._conn, runtime, raw, now=now) for raw in data if isinstance(raw, dict)
-        ]
+        data, token = self._page(client, kind, runtime, args, call)
+        items = media_items(self._conn, runtime, data, now=self._clock())
         return {**self._head(runtime, username), "items": items, "next_cursor": token}
+
+    def media_list(self, client: str, args: Mapping[str, Any]) -> dict[str, Any]:
+        return self._media_page(client, args, "media_list", C.MEDIA_LIST, "media", node="me")
 
     def story_list(self, client: str, args: Mapping[str, Any]) -> dict[str, Any]:
         """The account's live Stories (``GET /<IG_ID>/stories``; R-IG11, 🧪 GI-3 on this host):
         ``igm_`` refs like any media, so ``media_get`` reads one. A Story lives 24 hours."""
-        runtime, username = self._read(args.get("account"), C.MEDIA_LIST)
-        limit = str(args.get("limit", _PAGE))
-
-        def call(after: str | None) -> Any:
-            params = {
-                "fields": self._fields(),
-                "limit": limit,
-                **({"after": after} if after else {}),
-            }
-            return runtime.api.get(runtime.user_id, "stories", params=params)
-
-        data, token = self._page(client, "story_list", runtime, args, call)
-        now = self._clock()
-        items = [
-            media_item(self._conn, runtime, raw, now=now) for raw in data if isinstance(raw, dict)
-        ]
-        return {**self._head(runtime, username), "items": items, "next_cursor": token}
+        return self._media_page(client, args, "story_list", C.MEDIA_LIST, "stories")
 
     def story_insights(self, args: Mapping[str, Any]) -> dict[str, Any]:
         """A Story's own metrics (R-IG11), checked before Meta is asked."""
@@ -242,14 +238,17 @@ class InstagramService:
     def media_get(self, args: Mapping[str, Any]) -> dict[str, Any]:
         runtime, username = self._read(args.get("account"), C.MEDIA_GET)
         ident = self._media_id(runtime, args["media"])
-        raw = graph_read(lambda: runtime.api.get(ident, params={"fields": self._fields()}))
+        fields = self._fields() + ",children{id,media_type}"
+        raw = node_read(lambda: runtime.api.get(ident, params={"fields": fields}))
         item = media_item(self._conn, runtime, raw, now=self._clock())
-        return {**item, **self._head(runtime, username, item.pop("untrusted"))}
+        children = media_children(self._conn, runtime, raw, now=self._clock())
+        head = self._head(runtime, username, item.pop("untrusted"))
+        return {**item, "children": children, **head}
 
     def media_insights(self, args: Mapping[str, Any]) -> dict[str, Any]:
         runtime, username = self._read(args.get("account"), C.INSIGHTS_READ)
         ident = self._media_id(runtime, args["media"])
-        raw = graph_read(lambda: runtime.api.get(ident, params={"fields": "media_type,timestamp"}))
+        raw = node_read(lambda: runtime.api.get(ident, params={"fields": "media_type,timestamp"}))
         try:
             params = insights.media_params(
                 args["metrics"],
@@ -295,26 +294,11 @@ class InstagramService:
             return runtime.api.get(ident, edge, params=params)
 
         data, token = self._page(client, kind, runtime, args, call)
-        now = self._clock()
-        items = [
-            comment_item(self._conn, runtime, raw, now=now) for raw in data if isinstance(raw, dict)
-        ]
+        items = comment_items(self._conn, runtime, data, now=self._clock())
         return {**self._head(runtime, username), "items": items, "next_cursor": token}
 
     def tag_list(self, client: str, args: Mapping[str, Any]) -> dict[str, Any]:
-        runtime, username = self._read(args.get("account"), C.TAG_LIST)
-
-        def call(after: str | None) -> Any:
-            params = {"fields": self._fields(), "limit": str(args.get("limit", _PAGE)),
-                      **({"after": after} if after else {})}  # fmt: skip
-            return runtime.api.get(runtime.user_id, "tags", params=params)
-
-        data, token = self._page(client, "tag_list", runtime, args, call)
-        now = self._clock()
-        items = [
-            media_item(self._conn, runtime, raw, now=now) for raw in data if isinstance(raw, dict)
-        ]
-        return {**self._head(runtime, username), "items": items, "next_cursor": token}
+        return self._media_page(client, args, "tag_list", C.TAG_LIST, "tags")
 
     # -- conversations ---------------------------------------------------------------------------
 
@@ -328,8 +312,9 @@ class InstagramService:
             return runtime.api.get("me", "conversations", params=params)
 
         data, token = self._page(client, "conversation_list", runtime, args, call)
-        items = conversation_items(self._conn, runtime, data, username, now=self._clock())
-        return {**self._head(runtime, username), "items": items, "next_cursor": token}
+        items, skipped = conversation_items(self._conn, runtime, data, username, now=self._clock())
+        return {**self._head(runtime, username), "items": items, "skipped": skipped,
+                "next_cursor": token}  # fmt: skip
 
     def conversation_messages(self, args: Mapping[str, Any]) -> dict[str, Any]:
         runtime, username = self._read(args.get("account"), C.HISTORY_READ)
@@ -398,10 +383,48 @@ class InstagramService:
 
         result = self._write(
             client, "comms_instagram_comment_reply", a, C.COMMENT_REPLY,
-            {"comment": a["comment"], "text": a["text"]},
+            {"comment": a["comment"], "text": _laid_out(a["text"])},
             on_created=self._created("comment", "comment"), prepare=prepare,
         )  # fmt: skip
         return {"comment": None, **result}
+
+    def comment_create(self, client: str, a: Mapping[str, Any]) -> dict[str, Any]:
+        """The account's own comment on its post (R-CAT1)."""
+        result = self._write(
+            client, "comms_instagram_comment_create", a, C.COMMENT_REPLY,
+            {"media": a["media"], "text": _laid_out(a["text"])},
+            on_created=self._created("comment", "comment"),
+            prepare=lambda runtime: self._owned(runtime, a["media"], "media"),
+        )  # fmt: skip
+        return {"comment": None, **result}
+
+    def private_reply(self, client: str, a: Mapping[str, Any]) -> dict[str, Any]:
+        """One DM to whoever wrote a comment (R-CAT1): Meta takes one per comment, within 7 days
+        of it, so an older comment is refused here."""
+        text = self._dm_text(a["text"])
+
+        def prepare(runtime: AccountRuntime) -> dict[str, Any] | None:
+            ident = store.resolve_object(self._conn, a["comment"], "comment", runtime.account_id)
+            raw = node_read(lambda: runtime.api.get(ident, params={"fields": "timestamp"}))
+            at = instant(raw.get("timestamp"))
+            if at is None or timeutil.utc(self._clock()) - at < PRIVATE_REPLY_WINDOW:
+                return None  # Meta decides
+            return {"result": "FAILED", "code": "WINDOW_CLOSED", "op_ref": None, "replayed": False}
+
+        return self._write(
+            client, "comms_instagram_private_reply", a, C.MESSAGE_REPLY,
+            {"comment": a["comment"], "text": text}, prepare=prepare,
+        )  # fmt: skip
+
+    def _dm_text(self, raw: str) -> str:
+        """A DM as it would be sent, with the account's disclosure; checked before any call."""
+        footer = self._accounts.settings.dm_disclosure
+        text = _laid_out(raw) + (f"\n\n{footer}" if footer else "")
+        try:
+            check_dm(text)
+        except ValueError:
+            raise CommsError("INVALID_ARGUMENT") from None
+        return text
 
     def comment_hide(self, client: str, a: Mapping[str, Any]) -> dict[str, Any]:
         return self._write(
@@ -424,18 +447,20 @@ class InstagramService:
         )  # fmt: skip
 
     def message_send(self, client: str, a: Mapping[str, Any]) -> dict[str, Any]:
-        """A DM reply inside the 24-hour window (D-I8): the window is read live first, and a
-        closed window answers ``FAILED WINDOW_CLOSED`` with nothing recorded or sent."""
-        footer = self._accounts.settings.dm_disclosure
-        text = a["text"] if not footer else f"{a['text']}\n\n{footer}"
+        """A DM reply inside the 24-hour window (D-I8): the window is read live first. Nothing
+        is recorded or sent for a closed window (``FAILED WINDOW_CLOSED``) or for one the
+        readable messages cannot decide (``FAILED CAPABILITY_UNAVAILABLE``)."""
+        text = self._dm_text(a["text"])
 
         def prepare(runtime: AccountRuntime) -> dict[str, Any] | None:
             igsid = store.resolve_object(self._conn, a["person"], "person", runtime.account_id)
             thread = conversation_id(runtime, igsid, self._throttle)
-            recent = message_items(runtime, thread, igsid, _WINDOW_LOOKBACK, self._throttle)
-            if window_open(recent, timeutil.utc(self._clock())):
+            now = timeutil.utc(self._clock())
+            window = window_state(runtime, thread, igsid, now, self._throttle)
+            if window == "open":
                 return None
-            return {"result": "FAILED", "code": "WINDOW_CLOSED", "op_ref": None, "replayed": False}
+            code = "WINDOW_CLOSED" if window == "closed" else "CAPABILITY_UNAVAILABLE"
+            return {"result": "FAILED", "code": code, "op_ref": None, "replayed": False}
 
         return self._write(
             client, "comms_instagram_message_send", a, C.MESSAGE_REPLY,
@@ -461,6 +486,16 @@ class InstagramService:
         return {**self._head(runtime, username), **live,
                 "containers_last_24h": self._publishing().budget_used(runtime),
                 "container_budget": CONTAINER_BUDGET}  # fmt: skip
+
+    def container_status(self, a: Mapping[str, Any]) -> dict[str, Any]:
+        """Whether Meta has finished one container (R-CAT1): the read ``publish`` makes, without
+        publishing. ``ready`` is the only state ``publish`` accepts."""
+        runtime, username = self._read(a.get("account"), C.PUBLISHING_QUOTA_READ)
+        box = store.container(self._conn, a["container"], runtime.account_id)
+        status = box.status if box.status == "PUBLISHED" else container_status(runtime, box)
+        return {**self._head(runtime, username), "container": box.ref, "kind": box.kind,
+                "status": status, "ready": status == "FINISHED" and box.kind != "child",
+                "media": box.media_ref}  # fmt: skip
 
     def _blocked(self, runtime: AccountRuntime, live: Mapping[str, int | None]) -> str | None:
         """What a create answers before Meta: the ledger's budget, then the live post quota."""
@@ -494,12 +529,16 @@ class InstagramService:
         refusal = STATE_CODE[write_state] if write_state is not S.AVAILABLE else None
         caption = args.get("caption")
         tags, mentions = caption_counts(caption) if isinstance(caption, str) else (0, 0)
+        lines, paragraphs, warning = spacing(caption) if isinstance(caption, str) else (0, 0, None)
         return {
             **self._head(runtime, username),
             "create": tool,
             "kind": "carousel" if tool == "carousel_create" else args["kind"],
             "children": len(args["children"]) if tool == "carousel_create" else None,
             "caption_chars": len(caption) if isinstance(caption, str) else 0,
+            "caption_lines": lines,
+            "caption_paragraphs": paragraphs,
+            "caption_warning": warning,
             "hashtags": tags,
             "mentions": mentions,
             "writes_allowed": write_state is S.AVAILABLE,
@@ -515,6 +554,10 @@ class InstagramService:
         self, client: str, tool: str, a: Mapping[str, Any], capability: C, kind_of: str
     ) -> dict[str, Any]:
         args = _create_args(a, ("account", "request_id", "preview_digest"))
+        try:  # shapes before any call to Meta
+            (check_carousel if tool == "carousel_create" else check_container)(args)
+        except ValueError:
+            raise CommsError("INVALID_ARGUMENT") from None
 
         def prepare(runtime: AccountRuntime) -> dict[str, Any] | None:
             digest = a.get("preview_digest")
@@ -567,6 +610,8 @@ class InstagramService:
 
         def bind(runtime: AccountRuntime) -> Callable[[Any, str], Mapping[str, Any]]:
             def made(conn: Any, provider_ref: str) -> Mapping[str, Any]:
+                if provider_ref == MEDIA_UNKNOWN:  # published; nothing to name it by
+                    return {"media": None}
                 ref = store.object_ref(
                     conn, runtime.account_id, "media", provider_ref, now=self._clock()
                 )
@@ -583,9 +628,22 @@ class InstagramService:
 
 
 def _create_args(a: Mapping[str, Any], drop: tuple[str, ...]) -> dict[str, Any]:
-    """A create's arguments as Meta will see them: everything but comms' own fields."""
-    return {k: (list(v) if isinstance(v, (list, tuple)) else v) for k, v in a.items()
+    """A create's arguments as Meta will see them: everything but comms' own fields, the
+    caption laid out (R-IG12)."""
+    args = {k: (list(v) if isinstance(v, (list, tuple)) else v) for k, v in a.items()
             if k not in drop}  # fmt: skip
+    caption = a.get("caption")
+    if "caption" in args and isinstance(caption, str):
+        args["caption"] = _laid_out(caption)
+    return args
+
+
+def _laid_out(text: str) -> str:
+    """``layout.laid_out``, refused when nothing is left to say."""
+    text = laid_out(text)
+    if not text.strip():
+        raise CommsError("INVALID_ARGUMENT")
+    return text
 
 
 def _preview_digest(tool: str, account_ref: str, args: Mapping[str, Any]) -> str:

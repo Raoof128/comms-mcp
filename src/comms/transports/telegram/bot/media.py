@@ -10,18 +10,18 @@ error, a log or an output.
 
 from __future__ import annotations
 
-import json
 import time
-from collections.abc import Iterator
 from typing import Any
 
 from comms.transports.net import MAX_DOWNLOAD_BYTES, DownloadRefused, MediaBlob, blob
+from comms.transports.telegram.bot.classify import _retry_after
 from comms.transports.telegram.bot.http import BotApi, BotTransportError
 
 __all__ = ["BotMedia"]
 
 DOWNLOAD_DEADLINE_S = 30.0
 _SCANNED = 20  # the newest retained updates that name the file; one is enough
+_TOO_BIG = "Bad Request: file is too big"
 
 
 class BotMedia:
@@ -41,6 +41,8 @@ class BotMedia:
         result = envelope.get("result") if envelope.get("ok") is True else None
         if answer.http_status == 429:
             raise DownloadRefused("RATE_LIMITED", retry_after=_retry_after(envelope))
+        if answer.http_status == 400 and envelope.get("description") == _TOO_BIG:
+            raise DownloadRefused("PROVIDER_UNSUPPORTED")  # as our own size cap answers
         if not isinstance(result, dict) or not isinstance(result.get("file_path"), str):
             raise DownloadRefused(
                 "NOT_FOUND" if answer.http_status == 400 else "PROVIDER_UNAVAILABLE"
@@ -57,38 +59,17 @@ class BotMedia:
 
     def file_id(self, file_unique_id: str) -> str:
         """The newest retained ``file_id`` for a file (H3's download, H4's resend)."""
-        if (
-            not isinstance(file_unique_id, str)
-            or not file_unique_id.isascii()
-            or '"' in file_unique_id
-        ):
+        if not isinstance(file_unique_id, str) or not file_unique_id.isascii():
             raise DownloadRefused("NOT_FOUND")
-        needle = json.dumps({"file_unique_id": file_unique_id})[1:-1]
-        pattern = "%" + needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        # the text test only spares parsing other payloads; the match is the exact JSON field
         rows = self._conn.execute(
-            "SELECT payload FROM bot_updates WHERE payload LIKE ? ESCAPE '\\'"
-            " ORDER BY update_id DESC LIMIT ?",
-            (pattern, _SCANNED),
+            "SELECT json_extract(u.payload, n.path || '.file_id')"
+            " FROM bot_updates AS u, json_tree(u.payload) AS n"
+            " WHERE instr(u.payload, ?) > 0 AND n.key = 'file_unique_id' AND n.atom = ?"
+            " ORDER BY u.update_id DESC LIMIT ?",
+            (file_unique_id, file_unique_id, _SCANNED),
         ).fetchall()
-        for (payload,) in rows:
-            for node in _objects(json.loads(payload)):
-                found = node.get("file_id")
-                if node.get("file_unique_id") == file_unique_id and isinstance(found, str):
-                    return found
+        for (found,) in rows:
+            if isinstance(found, str):
+                return found
         raise DownloadRefused("NOT_FOUND")  # purged by retention, or never retained
-
-
-def _objects(value: Any) -> Iterator[dict[str, Any]]:
-    if isinstance(value, dict):
-        yield value
-        for child in value.values():
-            yield from _objects(child)
-    elif isinstance(value, list):
-        for child in value:
-            yield from _objects(child)
-
-
-def _retry_after(envelope: Any) -> int | None:
-    params = envelope.get("parameters") if isinstance(envelope, dict) else None
-    wait = params.get("retry_after") if isinstance(params, dict) else None
-    return wait if type(wait) is int and wait > 0 else None

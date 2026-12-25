@@ -11,6 +11,7 @@ through ``user.send`` with its one reconciliation.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Coroutine, Mapping
 from datetime import datetime
 from typing import Any, Protocol
@@ -42,6 +43,11 @@ __all__ = ["UserAdmin"]
 
 ACTOR = "telegram_user"
 ADMIN_TIMEOUT_S = 15.0
+# The whole of an upload, parts and all: inside TelethonThread.run's 120 s, so an unfinished
+# one is a known failure (nothing names the file yet) rather than an unknown outcome.
+UPLOAD_DEADLINE_S = 90.0
+_REFUSED_CODES = frozenset({"INVALID_ARGUMENT", "NOT_AUTHORIZED", "NOT_FOUND"})
+_ONCE = frozenset({"send_text_once", "send_media_once", "forward_once"})
 _SPECS: Mapping[Capability, Callable[[Mapping[str, Any]], dict[str, Any]]] = {
     **MEMBER_SPECS,
     **CHAT_SPECS,
@@ -76,11 +82,39 @@ class AdminSession(TextSender, Forwarder, Protocol):
     ) -> Any: ...  # A47: an InputMedia, or a ProviderResult refusal
 
     async def send_media_once(
-        self, peer: Any, media: Any, caption: str, random_id: int, *, timeout: float
-    ) -> Any: ...
+        self, peer: Any, media: Any, caption: str, random_id: int, *, timeout: float,
+        options: Mapping[str, Any] | None = None,
+    ) -> Any: ...  # fmt: skip
 
 
 Runner = Callable[[Coroutine[Any, Any, Any]], Any]
+
+
+class _Noting:
+    """The session for one keyed send, remembering why Telegram refused it: a
+    ``DeliveryResult`` carries no reason."""
+
+    def __init__(self, session: Any) -> None:
+        self._session, self.code = session, None
+
+    def __getattr__(self, name: str) -> Any:
+        call = getattr(self._session, name)
+        if name not in _ONCE:
+            return call
+
+        async def once(*args: Any, **kwargs: Any) -> Any:
+            attempt = await call(*args, **kwargs)
+            self.code = getattr(attempt, "code", None)
+            return attempt
+
+        return once
+
+
+async def _uploading(upload: Coroutine[Any, Any, Any]) -> Any:
+    try:
+        return await asyncio.wait_for(upload, UPLOAD_DEADLINE_S)
+    except TimeoutError:
+        return ProviderResult("FAILED", "PROVIDER_UNAVAILABLE")  # no message was created
 
 
 class UserAdmin:
@@ -130,7 +164,7 @@ class UserAdmin:
             return self.create_group(op.args)
         if op.capability is Capability.MEDIA_UPLOAD:
             return self._run(  # type: ignore[no-any-return]
-                self._session.upload_media_self(spec, timeout=ADMIN_TIMEOUT_S)
+                _uploading(self._session.upload_media_self(spec, timeout=ADMIN_TIMEOUT_S))
             )
         if op.capability is Capability.CHAT_SET_PHOTO:  # G8: uploaded in parts, then set
             return self._run(  # type: ignore[no-any-return]
@@ -151,17 +185,19 @@ class UserAdmin:
             peer = self._session.input_peer(peer_type, peer_id)
         except GatewayError:
             return ProviderResult("FAILED", "PROVIDER_UNAVAILABLE")  # provably unsent
+        session: Any = _Noting(self._session)
         delivered: DeliveryResult = self._run(
             send(
-                self._session,
+                session,
                 peer,
                 chat,
                 spec["text"],
                 random_id_for(op_key),
                 reply_to=spec.get("reply_to_message_id"),
+                options=spec.get("options"),
             )
         )
-        return _sent(delivered)
+        return _sent(delivered, session.code)
 
     def _forward(
         self, spec: Mapping[str, Any], peer_type: str, peer_id: int, chat: str, op_key: str
@@ -172,12 +208,11 @@ class UserAdmin:
             from_peer = self._session.input_peer(*unmark_chat_id(spec["from_chat"]))
         except GatewayError:
             return ProviderResult("FAILED", "PROVIDER_UNAVAILABLE")  # provably unsent
+        session: Any = _Noting(self._session)
         delivered: DeliveryResult = self._run(
-            forward(
-                self._session, from_peer, spec["message_id"], to_peer, chat, random_id_for(op_key)
-            )
+            forward(session, from_peer, spec["message_id"], to_peer, chat, random_id_for(op_key))
         )
-        return _sent(delivered)
+        return _sent(delivered, session.code)
 
     def _send_media(
         self, spec: Mapping[str, Any], peer_type: str, peer_id: int, chat: str, op_key: str
@@ -188,18 +223,25 @@ class UserAdmin:
             peer = self._session.input_peer(peer_type, peer_id)
         except GatewayError:
             return ProviderResult("FAILED", "PROVIDER_UNAVAILABLE")  # provably unsent
-        prepared = self._run(self._session.prepare_media(spec, timeout=ADMIN_TIMEOUT_S))
+        prepared = self._run(_uploading(self._session.prepare_media(spec, timeout=ADMIN_TIMEOUT_S)))
         if isinstance(prepared, ProviderResult):
             return prepared
+        session: Any = _Noting(self._session)
         try:
             delivered: DeliveryResult = self._run(
                 send_media(
-                    self._session, peer, chat, prepared, spec["caption"], random_id_for(op_key)
+                    session,
+                    peer,
+                    chat,
+                    prepared,
+                    spec["caption"],
+                    random_id_for(op_key),
+                    options=spec.get("options"),
                 )
             )
         except SendRefused as refused:  # Telegram refused it outright: nothing was sent
             return ProviderResult("FAILED", refused.code)
-        return _sent(delivered)
+        return _sent(delivered, session.code)
 
     def create_group(self, args: Mapping[str, Any]) -> ProviderResult:
         """``group.create`` (CREATE, resolve-only): no destination; the ref is the new chat's
@@ -212,15 +254,18 @@ class UserAdmin:
         )
 
 
-def _sent(delivered: DeliveryResult) -> ProviderResult:
-    """A keyed send's delivery result as an operation outcome; the ref is the message id."""
+def _sent(delivered: DeliveryResult, code: str | None = None) -> ProviderResult:
+    """A keyed send's delivery result as an operation outcome; the ref is the message id.
+    ``code`` is why Telegram refused, when the adapter said."""
     if delivered.kind is ResultKind.ACCEPTED:
         ref = delivered.provider_message_ref
         message_id = ref.rsplit(":", 1)[1] if ref else None
         return ProviderResult("SUCCEEDED", None, provider_ref=message_id)
     if delivered.kind is ResultKind.FAILED_PERMANENT:
-        return ProviderResult("FAILED", "NOT_AUTHORIZED")
+        return ProviderResult("FAILED", code if code in _REFUSED_CODES else "NOT_AUTHORIZED")
     if delivered.kind is ResultKind.FAILED_TRANSIENT:
-        detail = {"retry_after": delivered.retry_after} if delivered.retry_after else {}
+        if not delivered.retry_after:  # no flood wait: not a rate limit
+            return ProviderResult("FAILED", "PROVIDER_UNAVAILABLE")
+        detail = {"retry_after": delivered.retry_after}
         return ProviderResult("FAILED", "RATE_LIMITED", detail=detail)
     return ProviderResult("OUTCOME_UNKNOWN", None)

@@ -7,6 +7,7 @@ reach the retired tool vocabulary.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from comms.core.canonical import jcs_dumps
@@ -19,6 +20,7 @@ __all__ = [
     "TEXT_MAX",
     "USERNAME_MAX",
     "PageBudget",
+    "centred",
     "clamp",
     "fit",
     "text_codepoints",
@@ -81,6 +83,23 @@ class PageBudget:
         self._points -= points
         self._kept += 1
         return True
+
+
+def centred(
+    budget: PageBudget, older: Sequence[Any], newer: Sequence[Any]
+) -> tuple[tuple[Any, ...], bool]:
+    """A window around one message, newest first. Each side arrives nearest first and the
+    message itself leads ``older``, so a cut drops the far ends and never the message. The flag says whether anything was."""
+    sides, full = (older, newer), [False, False]
+    kept: tuple[list[Any], list[Any]] = ([], [])
+    for i in range(max(map(len, sides))):
+        for s, side in enumerate(sides):
+            if not full[s] and i < len(side):
+                if budget.take(side[i]):
+                    kept[s].append(side[i])
+                else:
+                    full[s] = True
+    return (*reversed(kept[1]), *kept[0]), any(full)
 
 
 def fit(data: dict[str, Any], element: str) -> int:

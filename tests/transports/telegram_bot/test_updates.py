@@ -63,14 +63,14 @@ def test_offset_persisted_with_ingest_atomically(conn):
     assert _stored(conn)[0][0] == 500 and state(conn) == ("polling", 502) and calls == [500, 501]
 
 
-def test_a_failing_ingest_hook_rolls_back_its_update_and_the_offset(conn):
+def test_a_failing_ingest_hook_rolls_back_its_update_and_skips_it(conn):
     def hook(c, update):
         if update["update_id"] == 501:
             raise RuntimeError("downstream refused")
 
-    with pytest.raises(RuntimeError):
-        _poller(conn, "getUpdates_two", on_update=hook).poll_once()
-    assert [r[0] for r in _stored(conn)] == [500] and state(conn) == ("polling", 501)
+    report = _poller(conn, "getUpdates_two", on_update=hook).poll_once()
+    assert (report.ingested, report.skipped) == (1, 1)
+    assert [r[0] for r in _stored(conn)] == [500] and state(conn) == ("polling", 502)
 
 
 def test_duplicate_update_harmless(conn):

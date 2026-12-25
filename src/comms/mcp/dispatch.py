@@ -15,9 +15,9 @@ authority). A result carries ``next_actions`` — follow-up tools suggested, nev
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
 
 from jsonschema import Draft202012Validator
 
@@ -80,7 +80,23 @@ def next_actions(
                     {"group": group, "recipient": arguments["recipient"]},
                 )
             )
+    if spec.name.startswith("comms_instagram_") and isinstance(arguments.get("account"), str):
+        actions += _instagram_actions(arguments, outcome, code)
     return actions[:_MAX_ACTIONS]
+
+
+def _instagram_actions(
+    arguments: Mapping[str, Any], outcome: Any, code: Any
+) -> list[dict[str, Any]]:
+    """What settles an unfinished Instagram write: the container's own status (R-CAT1)."""
+    container = arguments.get("container")
+    if not isinstance(container, str):
+        return []
+    if outcome == "OUTCOME_UNKNOWN" or (outcome == "FAILED" and code == "CONTAINER_NOT_READY"):
+        why = "see whether it is ready or already published"
+        account = {"account": arguments["account"], "container": container}
+        return [_action("comms_instagram_container_status", why, account)]
+    return []
 
 
 @dataclass(frozen=True)
@@ -108,6 +124,12 @@ class ToolResult:
         }
 
 
+class Runner(Protocol):
+    """Where a listener runs one tool call (``runtime/lanes.py``): off the event loop."""
+
+    async def __call__(self, step: Callable[[], Any], *, read_only: bool) -> Any: ...
+
+
 class Dispatcher:
     def __init__(self, services: ServiceRegistry) -> None:
         self._services = services
@@ -123,6 +145,23 @@ class Dispatcher:
         """Swap the service registry: a provider credential changed and the daemon rebuilt its
         adapters (D39-PRE E8a). The catalog, the schemas and every listener are unchanged."""
         self._services = services
+
+    async def acall(
+        self,
+        client: AuthenticatedClient,
+        name: str,
+        arguments: Mapping[str, Any],
+        run: Runner | None,
+    ) -> ToolResult:
+        """``call`` in its lane; on the caller's own thread when there are none (tests)."""
+        if run is None:
+            return self.call(client, name, arguments)
+        spec = self._tools.get(name) if isinstance(name, str) else None
+        read_only = spec is None or spec.read_only  # an unknown tool is refused, not an effect
+        result: ToolResult = await run(
+            lambda: self.call(client, name, arguments), read_only=read_only
+        )
+        return result
 
     def call(
         self, client: AuthenticatedClient, name: str, arguments: Mapping[str, Any]

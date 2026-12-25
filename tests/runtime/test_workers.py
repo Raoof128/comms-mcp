@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from types import SimpleNamespace
 
 import pytest
 import sqlcipher3
@@ -9,7 +10,7 @@ import sqlcipher3
 from comms.core.audit.chain import ChainError
 from comms.core.audit.integrity import is_degraded
 from comms.core.delivery.engine import ExecutorLease
-from comms.runtime.workers import DaemonStop, Loop, Workers, startup_recovery
+from comms.runtime.workers import DaemonStop, Loop, Workers, build_workers, startup_recovery
 from comms.transports.telegram.bot.http import BotTransportError
 from tests.core.audit.legacy_fixtures import comms_world
 from tests.core.campaign_helpers import NOW
@@ -215,3 +216,18 @@ async def test_an_async_step_is_awaited_and_classified_like_a_sync_one(conn):
     await _run_until(workers, lambda: calls["ok"] >= 3 and calls["flaky"] >= 1)
     assert calls["ok"] >= 3 and calls["flaky"] >= 1
     assert not is_degraded(conn)  # a recoverable failure, not a safety one
+
+
+def test_tokens_near_expiry_are_refreshed_by_a_loop_only_when_there_are_any(conn):
+    adapters = SimpleNamespace(delivery={}, poller=None, worker=None, relay=None)
+
+    def loops(refresh):
+        built = build_workers(
+            SimpleNamespace(conn=conn), adapters, Held(), clock=lambda: NOW, refresh_tokens=refresh
+        )
+        return {loop.name: loop for loop in built.loops}
+
+    assert "token_refresh" not in loops(None)
+    refresh = Script()
+    loop = loops(refresh)["token_refresh"]
+    assert (loop.step, loop.every, loop.lane) == (refresh, 21_600.0, "exclusive")

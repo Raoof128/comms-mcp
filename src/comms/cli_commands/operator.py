@@ -71,11 +71,13 @@ OPERATOR_COMMANDS: Mapping[tuple[str, ...], Sequence[Arg]] = {
     ("relay", "status"): (("--state-dir", "optional"),),
     # proposed A49: Instagram accounts; the token is typed at the hidden prompt, as a credential
     ("transport", "instagram", "account", "add"): (("alias", "positional"),),
+    ("transport", "instagram", "account", "reauth"): (("alias", "positional"),),
     ("transport", "instagram", "account", "list"): (),
     ("transport", "instagram", "account", "remove"): (("alias", "positional"),),
     ("transport", "instagram", "token", "refresh"): (
         ("--alias", "optional"),
         ("--all", "switch"),
+        ("--due", "switch"),
     ),
     ("transport", "instagram", "doctor"): (),
     # proposed A50: Pinterest accounts; the OAuth code is typed at the hidden prompt
@@ -108,6 +110,7 @@ _VALUE_FROM_STDIN = frozenset(
         ("credential", "set"),
         ("credential", "rotate"),
         ("transport", "instagram", "account", "add"),
+        ("transport", "instagram", "account", "reauth"),
         ("transport", "pinterest", "account", "add"),  # proposed A50: the OAuth code
     }
 )

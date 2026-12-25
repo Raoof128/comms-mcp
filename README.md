@@ -21,7 +21,7 @@ and WhatsApp through a single MCP server, with every write audited. It runs on t
   carousel and video Pins to publish, Pins to edit and delete. A comms-side daily Pin budget, the
   same opaque refs, audit chain and host prompts as everything else. Specification:
   `docs/pinterest-spec-v0.1.md`; live gates in `docs/runbooks/live-acceptance-pinterest.md`.
-- **One MCP catalog of 130 tools** (154 with the 24 Instagram tools, 172 with the 18 Pinterest
+- **One MCP catalog of 130 tools** (157 with the 27 Instagram tools, 175 with the 18 Pinterest
   tools): messages, media, groups and their admin, a directory of people, locations and
   audiences, campaigns, context reads, and account status.
 - **Authority:** an owner command is the authorization (comms spec v0.3, `owner_full_admin`).

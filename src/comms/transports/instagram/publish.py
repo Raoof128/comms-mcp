@@ -8,7 +8,9 @@ budget, written as soon as Meta answers with an id (before the executor records 
 crash never loses a container the budget must count. ``publish`` resolves by the container's
 status: ``FINISHED`` publishes; ``IN_PROGRESS``, ``ERROR`` and ``EXPIRED`` answer ``FAILED`` with
 a fixed code; a container the ledger already knows as published answers ``SUCCEEDED`` with its
-``igm_`` and makes no call. Nothing here polls, and a media URL is checked, never fetched.
+``igm_`` and makes no call. A container that is published but whose media id comms never
+learned also answers ``SUCCEEDED``, with no media: it is never published again. Nothing here
+polls, and a media URL is checked, never fetched.
 """
 
 from __future__ import annotations
@@ -36,14 +38,18 @@ __all__ = [
     "CONTAINER_BUDGET",
     "ITEM_KINDS",
     "LEDGER_KIND",
+    "MEDIA_UNKNOWN",
     "Publisher",
     "caption_counts",
     "check_carousel",
     "check_container",
+    "container_status",
     "quota",
 ]
 
 CONTAINER_BUDGET = 400  # containers per rolling 24 h per account ✅
+# published, media id never learned: not a provider id (those are numeric)
+MEDIA_UNKNOWN = "unknown"
 CAPTION_MAX, HASHTAGS_MAX, MENTIONS_MAX, ALT_TEXT_MAX = 2200, 30, 20, 1000
 CAROUSEL_MIN, CAROUSEL_MAX = 2, 10
 THUMB_OFFSET_MAX = 15 * 60 * 1000  # a Reel is at most 15 minutes; the offset is in ms
@@ -194,6 +200,14 @@ def quota(runtime: AccountRuntime, since: int | None = None) -> dict[str, int | 
 # -- the adapter's three calls -------------------------------------------------------------------
 
 
+def container_status(runtime: AccountRuntime, box: store.Container) -> str | None:
+    """Meta's ``status_code`` for one container, or None for one it does not document."""
+    found = graph_read(
+        lambda: runtime.api.get(box.creation_id, params={"fields": "status_code"})
+    ).get("status_code")
+    return found if isinstance(found, str) and found in store.CONTAINER_STATUSES else None
+
+
 class Publisher:
     """The publishing calls, registered on ``InstagramAdmin`` (one adapter per actor)."""
 
@@ -257,20 +271,22 @@ class Publisher:
             box = store.container(conn, op.args["container"], account_id)
             if box.kind == "child":  # a carousel item is published only inside its carousel
                 return ProviderResult("FAILED", "INVALID_ARGUMENT")
-            if box.status == "PUBLISHED" and box.media_ref is not None:
-                media = store.resolve_object(conn, box.media_ref, "media", account_id)
+            if box.status == "PUBLISHED":
+                media = (
+                    MEDIA_UNKNOWN
+                    if box.media_ref is None
+                    else store.resolve_object(conn, box.media_ref, "media", account_id)
+                )
                 return ProviderResult("SUCCEEDED", None, provider_ref=media)
-            status = graph_read(
-                lambda: runtime.api.get(box.creation_id, params={"fields": "status_code"})
-            ).get("status_code")
+            status = container_status(runtime, box)
         except CommsError as refused:  # a read made no effect: a plain failure
             return ProviderResult("FAILED", refused.code)
         if status in _NOT_PUBLISHABLE:
             store.mark_container(conn, box.ref, status)
             return ProviderResult("FAILED", _NOT_PUBLISHABLE[status])
-        if status == "PUBLISHED":  # published, but comms never learned the media id (A19)
+        if status == "PUBLISHED":  # published, but comms never learned the media id
             store.mark_container(conn, box.ref, status)
-            return ProviderResult("OUTCOME_UNKNOWN", None)
+            return ProviderResult("SUCCEEDED", None, provider_ref=MEDIA_UNKNOWN)
         if status != "FINISHED":
             return ProviderResult("FAILED", "PROVIDER_UNAVAILABLE")
         store.mark_container(conn, box.ref, status)

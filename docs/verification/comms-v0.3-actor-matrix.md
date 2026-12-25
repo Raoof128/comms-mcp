@@ -137,10 +137,13 @@ The Instagram API with Instagram Login (`graph.instagram.com`, `docs/instagram-s
 | `comms_instagram_tag_list` | A done [tag.list]: `GET /{ig-id}/tags` |
 | `comms_instagram_conversation_list` / `comms_instagram_conversation_messages` | A done [history.read]: `GET /me/conversations`, `GET /{conversation-id}`, `GET /{message-id}` |
 | `comms_instagram_publish_quota` / `comms_instagram_publish_preview` | A done [publishing.quota_read]: `GET /{ig-id}/content_publishing_limit`, plus the local `igk_` ledger |
+| `comms_instagram_container_status` | A done [publishing.quota_read]: `GET /{container-id}?fields=status_code` (R-CAT1) |
 | `comms_instagram_container_create` | A done [media.container_create]: `POST /{ig-id}/media` (an `igk_` ledger row) |
 | `comms_instagram_carousel_create` | A done [media.carousel_create]: `POST /{ig-id}/media` with `media_type=CAROUSEL` and this account's child `igk_` |
 | `comms_instagram_publish` | A done [media.publish]: `GET /{container-id}?fields=status_code`, then `POST /{ig-id}/media_publish` |
 | `comms_instagram_comment_reply` | A done [comment.reply]: `POST /{comment-id}/replies` |
+| `comms_instagram_comment_create` | A done [comment.reply]: `POST /{media-id}/comments` (R-CAT1) |
+| `comms_instagram_private_reply` | A done [message.reply]: `POST /{ig-id}/messages` with `recipient.comment_id` (one per comment, within 7 days; R-CAT1) |
 | `comms_instagram_comment_hide` | A done [comment.hide]: `POST /{comment-id}?hide=` |
 | `comms_instagram_comments_enabled_set` | A done [media.comments_toggle]: `POST /{media-id}?comment_enabled=` |
 | `comms_instagram_comment_delete` | A done [comment.delete]: `DELETE /{comment-id}` |

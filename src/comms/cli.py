@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from comms.cli_commands.media import StageRefused, add_media_parser, stage
 from comms.cli_commands.operator import (
     BACKUP_FLOWS,
     CLI_FLOWS,
@@ -52,6 +53,7 @@ def build_parser() -> argparse.ArgumentParser:
     selftest.add_argument("--state-dir", default=None)
     selftest.add_argument("--runtime-dir", default=None)
     add_tool_parsers(sub)  # D30: campaign, location, audience, group, message
+    add_media_parser(sub)
     add_operator_parsers(sub)  # D31: the owner's commands, never MCP tools
     return parser
 
@@ -94,6 +96,30 @@ def _tool(args: argparse.Namespace) -> int:
         return 4
     print(json.dumps(response["data"], indent=2, sort_keys=True))
     return 0 if response["data"].get("error") is None else 4
+
+
+def _media(args: argparse.Namespace) -> int:
+    """``comms media stage``: one file, staged through the daemon in one command."""
+    import json
+
+    def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        response = _admin_request(
+            args.runtime_dir, {"cmd": "tool call", "args": {"tool": tool, "arguments": arguments}}
+        )
+        if response.get("ok") is not True:
+            raise StageRefused(_refusal(response))
+        data: dict[str, Any] = response["data"]
+        return data
+
+    try:
+        print(json.dumps(stage(args, call), indent=2, sort_keys=True))
+    except OSError:
+        print("comms: the daemon is not reachable", file=sys.stderr)
+        return 3
+    except StageRefused as refused:
+        print(f"comms: {refused}", file=sys.stderr)
+        return 4
+    return 0
 
 
 def _read_credential() -> str:
@@ -434,6 +460,11 @@ def main(argv: list[str] | None = None) -> None:
         build_parser().parse_args(argv or ["--help"])  # prints the comms usage and exits
     if argv[:1] and argv[0] in FAMILIES:
         code = _tool(build_parser().parse_args(argv))
+        if code:
+            raise SystemExit(code)
+        return
+    if argv[:1] == ["media"]:
+        code = _media(build_parser().parse_args(argv))
         if code:
             raise SystemExit(code)
         return

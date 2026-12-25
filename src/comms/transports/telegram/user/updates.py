@@ -3,14 +3,14 @@
 Consumes the neutral updates the adapter translates from the single session's stream (the
 session admits one consumer). ``message_id`` updates bind a send's provider ref through the
 ``random_id`` persisted before the call (``correlate_message_id``); a repeat or an unknown key
-changes nothing. ``message`` updates are retained once each in ``user_updates`` and handed to
-``sink`` as an ``InboundEvent`` in the same transaction, so a failing sink leaves no trace and a
-duplicate is harmless.
+changes nothing. A ``message`` update is recorded once in ``user_updates`` by its reference only
+(R-TG5: nothing reads the text, so it is never written to disk) and handed to ``sink`` as an
+``InboundEvent`` in the same transaction, so a failing sink leaves no trace and a duplicate is
+harmless.
 """
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
@@ -66,14 +66,8 @@ class UserUpdateConsumer:
         ref = f"{update.chat}:{update.message_id}"
         inserted = self._conn.execute(
             "INSERT INTO user_updates (event_ref, chat_id, message_id, kind, payload, received_at)"
-            " VALUES (?, ?, ?, 'message', ?, ?) ON CONFLICT (event_ref) DO NOTHING",
-            (
-                ref,
-                update.chat,
-                update.message_id,
-                json.dumps(dict(update.payload), sort_keys=True),
-                timeutil.iso(now),
-            ),
+            " VALUES (?, ?, ?, 'message', '{}', ?) ON CONFLICT (event_ref) DO NOTHING",
+            (ref, update.chat, update.message_id, timeutil.iso(now)),
         ).rowcount
         if inserted and self._sink is not None:
             self._sink(self._conn, InboundEvent("telegram", "message", ref, dict(update.payload)))

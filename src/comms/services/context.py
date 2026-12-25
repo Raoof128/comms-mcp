@@ -195,6 +195,12 @@ class ContextEngine:
     ) -> dict[str, Any]:
         return self._page(group, target, "recent", {"limit": _limit(limit), **_cursor(cursor)})
 
+    def members(
+        self, group: str, target: ProviderTarget, *, cursor: str | None = None
+    ) -> dict[str, Any]:
+        """One page of the member list; ``cursor`` is the source's own position."""
+        return self._page(group, target, "members", {"limit": _MAX_PAGE, **_cursor(cursor)})
+
     def from_sender(
         self,
         group: str,
@@ -218,16 +224,22 @@ class ContextEngine:
         before: int = 10,
         after: int = 10,
     ) -> dict[str, Any]:
-        return self._page(
-            group, target, "around", {"message_id": message_id, "before": before, "after": after}
-        )
+        """The window around one message; ``truncated`` says its far ends were left out."""
+        args = {"message_id": message_id, "before": before, "after": after}
+        page = self._read(target, "around", args)
+        return {**self._shaped(group, target, page), "truncated": page.truncated}
 
     def thread(
-        self, group: str, target: ProviderTarget, message_id: int | str, *, limit: int = 20
+        self,
+        group: str,
+        target: ProviderTarget,
+        message_id: int | str,
+        *,
+        limit: int = 20,
+        cursor: str | None = None,
     ) -> dict[str, Any]:
-        return self._page(
-            group, target, "thread", {"message_id": message_id, "limit": _limit(limit)}
-        )
+        args = {"message_id": message_id, "limit": _limit(limit), **_cursor(cursor)}
+        return self._page(group, target, "thread", args)
 
     def get(
         self,
@@ -245,9 +257,9 @@ class ContextEngine:
         result: dict[str, Any] = {"group_ref": group}
         parts = {
             "messages": lambda: self.recent(group, target, limit=message_limit),
-            "members": lambda: self._page(group, target, "members", {"limit": _MAX_PAGE}),
+            "members": lambda: self.members(group, target),
             # G6: read as admins, not derived from a member page the bot cannot produce
-            "admins": lambda: self._admins(group, target),
+            "admins": lambda: self.admins(group, target),
         }
         for part in ("messages", "members", "admins"):
             if part not in wanted:
@@ -263,15 +275,17 @@ class ContextEngine:
             raise CommsError("PROVIDER_UNSUPPORTED")
         return result
 
-    def _admins(self, group: str, target: ProviderTarget) -> dict[str, Any]:
+    def admins(
+        self, group: str, target: ProviderTarget, *, cursor: str | None = None
+    ) -> dict[str, Any]:
         """Administrators only, whatever the source returns (a role, never message text)."""
-        page = self._page(group, target, "admins", {})
+        page = self._page(group, target, "admins", _cursor(cursor))
         items = [
             {k: v for k, v in i.items() if k != "untrusted_text"}
             for i in page["items"]
             if i.get("role") in ("creator", "admin")
         ]
-        return {**page, "items": items, "next_cursor": None}
+        return {**page, "items": items}
 
     def read(self, target: ProviderTarget, kind: str, args: Mapping[str, Any]) -> ContextPage:
         """One raw provider read of any kind, provenance-checked, for the group reads service
@@ -337,7 +351,9 @@ class ContextEngine:
     def _page(
         self, group: str, target: ProviderTarget, kind: str, args: Mapping[str, Any]
     ) -> dict[str, Any]:
-        page = self._read(target, kind, args)
+        return self._shaped(group, target, self._read(target, kind, args))
+
+    def _shaped(self, group: str, target: ProviderTarget, page: ContextPage) -> dict[str, Any]:
         return {
             "group_ref": group,
             "source": page.provenance,
@@ -367,6 +383,7 @@ class ContextEngine:
     def _item(self, group: str, target: ProviderTarget, item: Mapping[str, Any]) -> dict[str, Any]:
         out = {k: v for k, v in item.items()
                if k not in _IDENTITIES and k not in ("untrusted", "media")}  # fmt: skip
+        reply = out.pop("reply_to_id", None)
         untrusted = dict(item.get("untrusted") or {})
         out["untrusted_text"] = untrusted.pop("text", None)
         out["untrusted"] = untrusted
@@ -376,19 +393,20 @@ class ContextEngine:
                 self._conn, target.transport, str(item["user_id"])
             )
         if item.get("message_id") is not None:
-            out["message_ref"] = object_ref(
-                self._conn,
-                "message",
-                target.transport,
-                target.actor,
-                destination_id(self._conn, target.destination_ref),
-                message_identity(target.identity, item["message_id"]),
-                now=self._clock(),
-            )
+            out["message_ref"] = self._message_ref(target, item["message_id"])
             media = self._media(target, item)
             if media is not None:
                 out["media_ref"] = media
+        if reply is not None:  # the message it answers, by ref as any other (R-CAT1)
+            out["reply_to_ref"] = self._message_ref(target, reply)
         return out
+
+    def _message_ref(self, target: ProviderTarget, message_id: Any) -> str:
+        return object_ref(
+            self._conn, "message", target.transport, target.actor,
+            destination_id(self._conn, target.destination_ref),
+            message_identity(target.identity, message_id), now=self._clock(),
+        )  # fmt: skip
 
     def _media(self, target: ProviderTarget, item: Mapping[str, Any]) -> str | None:
         """A47 (H2): a Telegram photo's or document's ``med_``. The user account's identity is

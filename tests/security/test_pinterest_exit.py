@@ -49,14 +49,14 @@ PROMPTED = {
     "comms_pinterest_pin_create",
     "comms_pinterest_pin_delete",
 }
-CATALOG_DIGEST = "09c2da271299cb22"  # a prefix of the pin (R-PN2)
+CATALOG_DIGEST = "29a48dd20de1c3b5"  # a prefix of the pin (R-CAT2)
 
 
 def test_the_18_tools_in_order_and_the_catalog_digest():
     names = [s.name for s in TOOL_CATALOG]
     assert tuple(n for n in names if n.startswith("comms_pinterest_")) == TOOLS
     assert names[-18:] == list(TOOLS)  # appended after A49's, so earlier order holds
-    assert len(TOOL_CATALOG) == PIN["count"] == 172
+    assert len(TOOL_CATALOG) == PIN["count"] == 175
     assert catalog_digest() == PIN["catalog"] and PIN["catalog"].startswith(CATALOG_DIGEST)
 
 

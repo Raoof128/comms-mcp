@@ -146,11 +146,21 @@ comms transport instagram doctor                   # per account: slot active, i
 - **Isolation:** the capability cache key is `(actor, destination_ref)` (`services/capability.py`), so every Instagram `ProviderTarget` carries the `iga_` as `destination_ref`; the ledger, quota reads and backoff are keyed the same way.
 - **Fixed catalog:** the tool list never varies by account (A29). Policy is answered at call time.
 
-## 5. Tool catalog (24 tools, `comms_instagram_*`)
+## 5. Tool catalog (27 tools, `comms_instagram_*`)
+
+Revision 5 (rulings R-CAT1 and R-IG12, 25 December 2026) adds three tools to the 24 below and fixes the layout of every text comms posts:
+
+| Tool | Endpoint | Capability | Semantics | Host |
+|---|---|---|---|---|
+| `comms_instagram_container_status` | `GET /<igk_>?fields=status_code` | `publishing.quota_read` | read; `ready` is the only state `publish` accepts | |
+| `comms_instagram_comment_create` | `POST /<igm_>/comments` (`message`) | `comment.reply` | CREATE | **prompt** |
+| `comms_instagram_private_reply` | `POST /<IG_ID>/messages` with `recipient.comment_id` | `message.reply` | MESSAGE_SEND, no key; Meta takes one per comment, within 7 days of it | **prompt** |
+
+`comms_instagram_media_get` also lists a carousel's items (`children`, as `igm_` refs). Every caption, comment and DM keeps its blank lines: line endings become `\n`, a caption whose only breaks are the two characters `\` and `n` gets real ones, trailing spaces go, and more than two blank lines in a row become two. `publish_preview` answers `caption_lines`, `caption_paragraphs` and `caption_warning` (`NO_BLANK_LINES` for a caption of several lines with no blank one).
 
 Every tool but `account_list` takes `account` (alias). Reads: optional, default from settings. Writes: required, plus `request_id` (A28). Every result is `structuredContent` plus the text copy, paginated at 25 (`cursor`). Bodies (captions, comment text, DM text) appear only in `untrusted_text` fields (A44). Every result's `structuredContent` is validated against its `outputSchema` before it is returned 🔧. Descriptions stay short (Claude Code truncates descriptions and the server `instructions` at 2,048 characters ✅). No `anyOf`, `oneOf` or `allOf` at a schema root (Claude Code flattens them ✅); property names `[A-Za-z0-9_.-]{1,64}`; every schema valid JSON Schema 2020-12 or Claude Code excludes the tool ✅.
 
-### 5.1 Reads (16, no `request_id`)
+### 5.1 Reads (16 of the 17, no `request_id`)
 | Tool | Endpoint | Capability | |
 |---|---|---|---|
 | `comms_instagram_account_list` | local | — | aliases, labels, policy, expiry days. Never tokens or ids |
@@ -170,7 +180,7 @@ Every tool but `account_list` takes `account` (alias). Reads: optional, default 
 | `comms_instagram_publish_quota` | `GET /<IG_ID>/content_publishing_limit?fields=quota_usage,config` (`since`, if given, no older than 24 h) | `publishing.quota_read` | ✅ host by doc 🔧; value 🧪 GI-3 |
 | `comms_instagram_publish_preview` | local plus one quota read | `publishing.quota_read` | D-I3: validates the exact args of one `container_create` or `carousel_create`, resolves the account, checks policy, quota and the `igk_` ledger, fetches the live `@username`, returns the preview and an advisory `preview_digest` (open question 3) |
 
-### 5.2 Writes (8, `account` and `request_id`)
+### 5.2 Writes (8 of the 10, `account` and `request_id`)
 | Tool | Endpoint | Capability | Semantics | Host |
 |---|---|---|---|---|
 | `comms_instagram_container_create` | `POST /<IG_ID>/media` (image, `REELS`, `STORIES`, or `is_carousel_item`) ✅ | `media.container_create` | CREATE | ask |
@@ -226,7 +236,7 @@ The reads are in `READS`. No entry has `steps`: the carousel is N+1 separate `re
 
 **Account insights (✅, 🔧):** metrics `accounts_engaged, comments, likes, profile_links_taps, reach, replies, reposts, saves, shares, total_interactions, views, follows_and_unfollows, follower_demographics, engaged_audience_demographics`. `period=day`; demographics `lifetime` plus required `timeframe`, only **`this_week`** or **`this_month`** (the others are unsupported since v20.0); `timeframe` overrides `since` and `until`. Only `reach` supports `time_series`; everything else is `total_value`. Breakdowns (`contact_button_type`, `follow_type` or `follower_type` 🧪 GI-5, `media_product_type`) only with `total_value`. Demographics need 100 followers or engagements and return the top 45. Account data is kept 90 days. Default lookback 24 h.
 
-**Media fields:** default `id, media_type, media_url, permalink, timestamp, like_count, comments_count, is_comment_enabled, thumbnail_url, alt_text, username`. `caption` is documented **Facebook-Login-only** on the IG Media node 🔧, so it is requested only when the owner sets `instagram.caption` to true in comms.json after GI-4 proves it (R-IG4), and the default set degrades without it. `media_url` is never requested (`permalink` names the post). `media_url` can be absent (copyrighted audio, flagged media): optional, fall back to `permalink` or `thumbnail_url`. Never request `media_product_type`, `saved_count`, `shares_count`, `reposts_count`, `total_*`, `boost_*`, `collaborators` (Facebook-Login-only ✅).
+**Media fields:** default `id, media_type, permalink, timestamp, like_count, comments_count, is_comment_enabled, alt_text, username`. `caption` is documented **Facebook-Login-only** on the IG Media node 🔧, so it is requested only when the owner sets `instagram.caption` to true in comms.json after GI-4 proves it (R-IG4), and the default set degrades without it. `media_url` and `thumbnail_url` are never requested (`permalink` names the post). Never request `media_product_type`, `saved_count`, `shares_count`, `reposts_count`, `total_*`, `boost_*`, `collaborators` (Facebook-Login-only ✅).
 
 **DMs (✅, 🔧):** the account may message a person only after they wrote first; the window is 24 hours, or up to 7 days after a Click-to-Direct ad (D-I8: comms enforces 24 h). Outside it, the Human Agent tag is a separate feature: out of scope, `FAILED` `WINDOW_CLOSED`. Text is UTF-8, at most 1,000 bytes. No groups. Details are readable for the 20 most recent messages; requests-folder threads inactive 30 days are not returned. Conversation calls are throttled at 2 per second per account. Meta's automated-chat disclosure rule (California and Germany named) is documented in the runbook; `instagram.dm_disclosure` is an optional footer.
 
@@ -299,7 +309,7 @@ Meta sends Instagram webhooks for the same app under `object: "instagram"`, fiel
 **Egress and layering:** `NETWORK_MODULES` gains `transports/instagram/http.py`; `_NAMES` lists the eight writes; the layering test passes.
 **Actor matrix:** an Instagram table with its own `| Tool | instagram |` header; every table names its actors in its header and the parser reads them from there, so the group tables are unchanged (R-IG4); `comms_instagram_account_list` is a local tool.
 **Exit test:** `tests/security/test_instagram_exit.py` pins the 24 names and order, the regenerated `catalog_pin.json` (every write tool re-pins because `ACTOR` gained a member), the ask list, `_NAMES`, `ADAPTER_CONTRACTS["instagram"]`, the four prefixes, the actor enums in `audit/specs.py` and `mcp/schemas.py`, and that `_meta` is emitted only for the four flagged tools.
-**Smoke:** `scripts/smoke_sweep.py` (the catalog sweep over `/mcp`) covers the 24 tools against a fake `GraphIgApi`; a short proxy-path check drives `tools/list` through `comms mcp --stdio` and asserts the `_meta` keys arrive.
+**Smoke:** `scripts/smoke_sweep.py` (the catalog sweep over `/mcp`) covers the 27 tools against a fake `GraphIgApi`; a short proxy-path check drives `tools/list` through `comms mcp --stdio` and asserts the `_meta` keys arrive.
 **Host matrix:** `comms mcp --stdio` under Claude Code with `MCP_SDK_GENERATION` `v1` and `v2` × `MCP_PROTOCOL_NEGOTIATION` unset, `auto`, `legacy`; the prompt appears for `comms_instagram_publish` in default and bypass modes; `claude -p` is denied; a deny rule removes `comms_instagram_message_send`. Desktop smoke with the log checked.
 
 **Live gates** (owner-run, on a throwaway account, writes only on a test post; evidence to `docs/verification/live-acceptance/<date>.json` through `tests/conformance/test_live_acceptance.py`; runbook `docs/runbooks/live-acceptance-instagram.md`; evidence, never a merge gate):
@@ -334,8 +344,8 @@ Each item names the files and the pin it moves. The plan sequences them.
 11. **`tests/security/test_egress.py` `NETWORK_MODULES`** gains `transports/instagram/http.py`.
 12. **Actor matrix:** `docs/verification/comms-v0.3-actor-matrix.md` gains an Instagram table; `tests/core/providers/test_actor_matrix.py` reads each table's actors from its header, and the behaviour test skips a table without the actor it drives (R-IG4).
 13. **CLI and runbooks:** `cli_commands/operator.py` learns `instagram account add|list|remove`, `token refresh`, `doctor`; `tests/security/test_runbooks.py` `EXPECTED` gains `clients-claude-code.md`'s new section and `live-acceptance-instagram.md`.
-14. **`transports/instagram/doctor.py`** finding codes `IG_ACCOUNT_UNREGISTERED`, `IG_ACCOUNT_UNCONFIGURED`, `IG_TOKEN_MISSING`, `IG_TOKEN_EXPIRED`, `IG_TOKEN_EXPIRING`, `IG_IDENTITY_MISMATCH`, `IG_IDENTITY_UNCHECKED` (a probe that cannot run never reports success), served by `comms transport instagram doctor` (R-IG3).
-15. **Smoke:** `scripts/smoke_sweep.py` sweeps the 24 tools; `docs/verification/comms-v0.3-smoke-map.json` and `tests/security/test_smoke_map.py` learn the new checks.
+14. **`transports/instagram/doctor.py`** finding codes `IG_ACCOUNT_UNREGISTERED`, `IG_ACCOUNT_UNCONFIGURED`, `IG_TOKEN_MISSING`, `IG_TOKEN_EXPIRED`, `IG_TOKEN_EXPIRING`, `IG_TOKEN_REJECTED` (Meta refused the token), `IG_IDENTITY_MISMATCH`, `IG_IDENTITY_UNCHECKED` (a probe that cannot run never reports success), served by `comms transport instagram doctor` (R-IG3).
+15. **Smoke:** `scripts/smoke_sweep.py` sweeps the 27 tools; `docs/verification/comms-v0.3-smoke-map.json` and `tests/security/test_smoke_map.py` learn the new checks.
 
 Not required, confirmed: no new dependency; no change to the relay Worker, the proxy, the mutation executor, the recovery path or the audit chain engine.
 

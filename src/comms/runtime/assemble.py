@@ -18,6 +18,7 @@ from comms.core.backup import age
 from comms.core.backup.export_import import StagedImports
 from comms.core.backup.transfer import TransferRegistry
 from comms.core.keys.slots import load_active
+from comms.mcp.dispatch import Runner
 from comms.runtime.adapters import Adapters, RelayKeys
 from comms.runtime.comms_runtime import CommsRuntime, RemoteConfig, build_comms_runtime
 from comms.runtime.operator import LegacySide
@@ -94,6 +95,7 @@ def assemble_runtime(
     legacy: LegacySide | None = None,
     reload: Callable[[], dict[str, Any]] | None = None,
     proofs: Mapping[str, Callable[[bytes], None]] | None = None,
+    run: Runner | None = None,
 ) -> Assembled:
     adapters = adapters_factory(state, settings)
     instagram = InstagramOperator(  # proposed A49: the adapters' Graph transport (None: network)
@@ -120,6 +122,7 @@ def assemble_runtime(
         local_port=settings.local_port,
         remote=remote,
         legacy=legacy,
+        run=run,
         operator_fields={
             "secrets": state.secrets,
             "proofs": proofs

@@ -150,6 +150,14 @@ _ACCOUNT_ROW = obj(
     ["account", "account_ref", "registered", "writes", "dms", "token_expires_in_days", "untrusted"],
 )
 
+_CHILD = obj(
+    {
+        "media": ref("instagram_media"),
+        "media_type": nullable(enum(("IMAGE", "VIDEO", "CAROUSEL_ALBUM"))),
+    },
+    ["media", "media_type"],
+)
+
 READ_TOOLS: tuple[ToolSpec, ...] = (
     _read(
         "account_list",
@@ -201,10 +209,10 @@ READ_TOOLS: tuple[ToolSpec, ...] = (
     _read(
         "media_get",
         "Get Instagram media",
-        "One post of the account, by its igm_ ref.",
+        "One post of the account, by its igm_ ref; a carousel lists its items in order.",
         {"media": ref("instagram_media")},
         ["media"],
-        _out(dict(_MEDIA_FIELDS), _MEDIA_UNTRUSTED),
+        _out({**_MEDIA_FIELDS, "children": nullable(array(_CHILD, high=20))}, _MEDIA_UNTRUSTED),
     ),
     _read(
         "media_insights",
@@ -290,7 +298,7 @@ READ_TOOLS: tuple[ToolSpec, ...] = (
         "conversation_list",
         "List DM conversations",
         "The account's DM conversations, one igp_ per person. Requests-folder threads idle for "
-        "30 days are not returned.",
+        "30 days are not returned; skipped counts threads that could not be read.",
         _PAGED,
         [],
         _out(
@@ -306,6 +314,7 @@ READ_TOOLS: tuple[ToolSpec, ...] = (
                     ),
                     high=25,
                 ),
+                "skipped": integer(0),
                 "next_cursor": nullable(CURSOR),
             }
         ),
@@ -324,10 +333,11 @@ READ_TOOLS: tuple[ToolSpec, ...] = (
                     obj(
                         {
                             "at": nullable(string(0, 32)),
-                            "direction": enum(("in", "out")),
+                            "direction": enum(("in", "out", "unknown")),
+                            "kind": enum(("text", "non_text")),
                             "untrusted_text": nullable(string(0, 1000)),
                         },
-                        ["at", "direction", "untrusted_text"],
+                        ["at", "direction", "kind", "untrusted_text"],
                     ),
                     high=20,
                 ),
@@ -378,6 +388,29 @@ COMMENT_WRITES: tuple[ToolSpec, ...] = (
         prompt=True,
     ),
     _write(
+        "comment_create",
+        "Comment on a post",
+        "Publicly comment on one of the account's own posts, as the account. To answer a "
+        "comment use comment_reply.",
+        {"media": ref("instagram_media"), "text": string(1, 2200)},
+        ["media", "text"],
+        _result({"comment": nullable(ref("instagram_comment"))}),
+        C.COMMENT_REPLY,
+        prompt=True,
+    ),
+    _write(
+        "private_reply",
+        "Privately reply to a comment",
+        "Send one DM to whoever wrote a comment: one per comment, within 7 days of it (else "
+        "FAILED WINDOW_CLOSED). They must answer before message_send can write to them. Text is "
+        "at most 1000 UTF-8 bytes.",
+        {"comment": ref("instagram_comment"), "text": string(1, 1000)},
+        ["comment", "text"],
+        _result(),
+        C.MESSAGE_REPLY,
+        prompt=True,
+    ),
+    _write(
         "comment_hide",
         "Hide or unhide a comment",
         "Hide (hide=true) or show again (hide=false) one comment. The owner's own comments "
@@ -422,12 +455,17 @@ COMMENT_WRITES: tuple[ToolSpec, ...] = (
 # -- publishing (IG-4; section 6) ---------------------------------------------------------------
 
 _URL = {"type": "string", "minLength": 9, "maxLength": 2048, "pattern": "^https://"}
+_CAPTION = {
+    **string(1, 2200),
+    "description": "Put a blank line (two line breaks) between paragraphs and before the "
+    "hashtags; a single line break only starts a new line.",
+}
 _ITEM = {
     "kind": enum(
         ("image", "reel", "story_image", "story_video", "carousel_image", "carousel_video")
     ),
     "url": _URL,
-    "caption": string(1, 2200),
+    "caption": _CAPTION,
     "alt_text": string(1, 1000),
     "location_id": {"type": "string", "pattern": "^[0-9]{1,20}$"},
     "share_to_feed": BOOL,
@@ -437,7 +475,7 @@ _ITEM = {
 }
 _CAROUSEL = {
     "children": array(ref("instagram_container"), low=2, high=10),
-    "caption": string(1, 2200),
+    "caption": _CAPTION,
     "location_id": _ITEM["location_id"],
     "is_ai_generated": BOOL,
 }
@@ -462,11 +500,31 @@ PUBLISH_READS: tuple[ToolSpec, ...] = (
         _out(_QUOTA),
     ),
     _read(
+        "container_status",
+        "Check a container",
+        "Whether Meta has finished processing one container. Publish it once ready is true; "
+        "ERROR and EXPIRED mean make a new one.",
+        {"container": ref("instagram_container")},
+        ["container"],
+        _out(
+            {
+                "container": ref("instagram_container"),
+                "kind": string(1, 32),
+                "status": nullable(
+                    enum(("IN_PROGRESS", "FINISHED", "ERROR", "EXPIRED", "PUBLISHED"))
+                ),
+                "ready": BOOL,
+                "media": nullable(ref("instagram_media")),
+            }
+        ),
+    ),
+    _read(
         "publish_preview",
         "Preview a container",
         "Check one container_create or carousel_create exactly as given (same arguments, no "
         "request_id): what it would make, whether policy, budget and quota allow it, and a "
-        "preview_digest the create may echo. Makes nothing.",
+        "preview_digest the create may echo. untrusted_text is the caption as it will be posted; "
+        "NO_BLANK_LINES warns that its lines will read as one block. Makes nothing.",
         {
             "create": enum(("container_create", "carousel_create")),
             **_ITEM,
@@ -489,6 +547,9 @@ PUBLISH_READS: tuple[ToolSpec, ...] = (
                 ),
                 "children": nullable(integer(2, 10)),
                 "caption_chars": integer(0, 2200),
+                "caption_lines": integer(0, 2200),
+                "caption_paragraphs": integer(0, 2200),
+                "caption_warning": nullable(enum(("NO_BLANK_LINES",))),
                 "hashtags": integer(0),
                 "mentions": integer(0),
                 "writes_allowed": BOOL,
@@ -528,7 +589,8 @@ PUBLISH_WRITES: tuple[ToolSpec, ...] = (
         "publish",
         "Publish a container",
         "Publish one container to the account's public feed. Still processing: FAILED "
-        "CONTAINER_NOT_READY, call again later with a new request_id. Public and irreversible.",
+        "CONTAINER_NOT_READY, call again later with a new request_id. SUCCEEDED with no media: "
+        "already published, do not post it again. Public and irreversible.",
         {"container": ref("instagram_container")},
         ["container"],
         _result({"media": nullable(ref("instagram_media"))}),

@@ -3,6 +3,7 @@
 import httpx
 import pytest
 
+from comms.core.errors import CommsError
 from comms.transports.instagram.http import GRAPH_IG_ORIGIN, GraphIgApi, GraphTransportError
 from comms.transports.net import EgressRefused
 from comms.transports.whatsapp.cloud.http import GraphRefused
@@ -117,3 +118,70 @@ def test_transport_errors_are_fixed_and_staged():
 def test_repr_redacts():
     api, _ = _api()
     assert TOKEN not in repr(api) and repr(api) == "GraphIgApi(<redacted>)"
+
+
+# -- Meta's usage headers (section 8): reads back off, writes never do ------------------------
+
+
+def _usage_api(headers):
+    clock, seen = [0.0], []
+
+    def answer(request):
+        seen.append(request.method)
+        return httpx.Response(200, json={}, headers=headers if len(seen) == 1 else {})
+
+    api = GraphIgApi(
+        _Store(TOKEN.encode()), purpose="meta-ig-access-token.main", version=1,
+        transport=httpx.MockTransport(answer), monotonic=lambda: clock[0],
+    )  # fmt: skip
+    return api, clock, seen
+
+
+@pytest.mark.parametrize(
+    ("header", "value", "wait"),
+    [
+        ("x-app-usage", '{"call_count": 90, "total_time": 1, "total_cputime": 1}', 60),
+        ("x-business-use-case-usage", '{"1": [{"type": "instagram", "total_cputime": 99}]}', 60),
+        (
+            "x-business-use-case-usage",
+            '{"1": [{"call_count": 100, "estimated_time_to_regain_access": 5}]}',
+            300,
+        ),
+    ],
+)
+def test_high_usage_backs_off_reads_but_never_writes(header, value, wait):
+    api, clock, seen = _usage_api({header: value})
+    api.me(("user_id",))
+    with pytest.raises(CommsError) as refused:
+        api.get("17841400000000001", "media")
+    assert refused.value.code == "RATE_LIMITED" and len(seen) == 1
+    api.post("17841400000000009", params={"hide": "true"})
+    api.delete("17841400000000009")
+    assert seen == ["GET", "POST", "DELETE"]
+    clock[0] = wait - 1
+    with pytest.raises(CommsError):
+        api.me(("user_id",))
+    clock[0] = wait
+    api.me(("user_id",))
+    assert len(seen) == 4
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        '{"call_count": 89}',
+        "not json",
+        "[" * 3000,
+        '{"call_count": "99"}',
+        '{"call_count": true}',
+        "[1]",
+        '{"1": [3, {"call_count": null}]}',
+        '{"1": {"call_count": 99}}',
+    ],
+)
+def test_low_or_malformed_usage_is_ignored(value):
+    for header in ("x-app-usage", "x-business-use-case-usage"):
+        api, _clock, seen = _usage_api({header: value})
+        api.me(("user_id",))
+        api.me(("user_id",))
+        assert len(seen) == 2

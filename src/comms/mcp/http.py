@@ -23,7 +23,7 @@ from comms.core.auth.leases import LeaseRefused, verify
 from comms.core.keys.slots import KeySlotStore
 from comms.http_guards import bearer_gate, duplicate_key_preflight, no_store
 from comms.mcp.catalog import tools_list_payload
-from comms.mcp.dispatch import AuthenticatedClient, Dispatcher
+from comms.mcp.dispatch import AuthenticatedClient, Dispatcher, Runner
 
 __all__ = ["CLIENT", "build_http_app", "lease_authenticator", "oauth_authenticator"]
 
@@ -89,7 +89,7 @@ def _tools() -> list[types.Tool]:
     ]
 
 
-def _server(dispatcher: Dispatcher) -> Server[Any]:
+def _server(dispatcher: Dispatcher, run: Runner | None) -> Server[Any]:
     tools = _tools()
 
     async def on_list_tools(ctx: Any, params: Any) -> types.ListToolsResult:
@@ -104,7 +104,8 @@ def _server(dispatcher: Dispatcher) -> Server[Any]:
                 is_error=True,
             )
         arguments = {} if "arguments" not in params.model_fields_set else params.arguments
-        payload = dispatcher.call(client, params.name, arguments or {}).to_mcp()
+        result = await dispatcher.acall(client, params.name, arguments or {}, run)
+        payload = result.to_mcp()
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=c["text"]) for c in payload["content"]],
             structured_content=payload["structuredContent"],
@@ -131,9 +132,10 @@ def build_http_app(
     max_request_bytes: int = 65536,
     allowed_hosts: tuple[str, ...] | None = None,
     allowed_origins: tuple[str, ...] | None = None,
+    run: Runner | None = None,
 ) -> Any:
     """The local ``/mcp`` app: bearer gate → strict-JSON preflight → stateless SDK app."""
-    sdk_app = _server(dispatcher).streamable_http_app(
+    sdk_app = _server(dispatcher, run).streamable_http_app(
         streamable_http_path="/mcp",
         json_response=True,
         stateless_http=True,

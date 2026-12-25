@@ -8,6 +8,7 @@ import pytest
 from comms.core.providers.capability import Capability as C
 from comms.core.providers.protocols import ProviderTarget, SemanticOperation
 from comms.core.providers.semantics import SEMANTICS
+from comms.transports.telegram.args import CHAT_PERMISSIONS
 from comms.transports.telegram.bot.admin import BotAdmin
 from comms.transports.telegram.bot.http import BotApi
 from tests.conformance.registry import REGISTRY
@@ -44,7 +45,16 @@ CASES = [
         C.MEMBER_RESTRICT,
         {"user_id": 42, "permissions": {"can_send_messages": False}},
         "restrictChatMember",
-        {"chat_id": -1001234567890, "user_id": 42, "permissions": {"can_send_messages": False}},
+        {
+            "chat_id": -1001234567890,
+            "user_id": 42,
+            "use_independent_chat_permissions": True,
+            "permissions": {
+                **{p: not p.startswith(("can_send_", "can_add_")) for p in CHAT_PERMISSIONS},
+                "can_react_to_messages": True,
+                "can_edit_tag": True,
+            },
+        },
     ),
 ]
 

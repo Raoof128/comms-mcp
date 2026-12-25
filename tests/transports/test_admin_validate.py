@@ -91,8 +91,9 @@ def test_a_lifted_restriction_grants_every_permission_again():
     args = {"user_id": 42, "permissions": "all"}
     _method, params = MEMBER_REQUESTS[C.MEMBER_RESTRICT](-100, args)
     spec = MEMBER_SPECS[C.MEMBER_RESTRICT](args)
-    for built in (params["permissions"], spec["permissions"]):
-        assert built == dict.fromkeys(sorted(CHAT_PERMISSIONS), True)
+    assert spec["permissions"] == dict.fromkeys(sorted(CHAT_PERMISSIONS), True)
+    assert set(params["permissions"]) > CHAT_PERMISSIONS  # and the two comms has no name for
+    assert all(params["permissions"].values())
     for adapter, target in (ADAPTERS["telegram_bot"], ADAPTERS["telegram_user"]):
         adapter.validate(SemanticOperation(C.MEMBER_RESTRICT, args), target)
         with pytest.raises(ValueError):

@@ -31,6 +31,7 @@ __all__ = [
     "PAGE",
     "PROVENANCE",
     "SEARCH_RESULT",
+    "WINDOW",
 ]
 
 PROVENANCE = (
@@ -50,7 +51,8 @@ INCLUDES = (
     "campaigns",
 )
 _IDENTITY_KEYS = (
-    "message_id", "sender_id", "from_id", "chat_id", "update_id", "user_id", "media_key", "media"
+    "message_id", "sender_id", "from_id", "chat_id", "update_id", "user_id", "media_key", "media",
+    "reply_to_id",
 )  # fmt: skip
 _STOPS = ("results", "groups", "requests", "messages", "seconds")
 
@@ -63,6 +65,7 @@ ITEM = {
         "observed_at": string(1, 64),
         "group_ref": SUBJECT,
         "message_ref": ref("message"),
+        "reply_to_ref": ref("message"),  # R-CAT1: the message it answers
         "media_ref": ref("media"),  # A47 (H2): a Telegram photo or document
         "untrusted_text": nullable(string(0, 65536)),
         "untrusted": ANY_OBJECT,
@@ -78,6 +81,11 @@ PAGE = obj(
         "next_cursor": nullable(CURSOR),
     },
     ["group_ref", "source", "items", "next_cursor"],
+)
+# R-CAT2: a window has no cursor, so a cut one says so
+WINDOW = obj(
+    {**PAGE["properties"], "truncated": BOOL},
+    [*PAGE["required"], "truncated"],
 )
 CONTEXT_FAILURES = (
     *READ_FAILURES,
@@ -139,7 +147,8 @@ CONTEXT_TOOLS: tuple[ToolSpec, ...] = (
     read(
         "comms_context_around_message",
         "Messages around one message",
-        "The messages just before and after one message, named by its ref.",
+        "The messages just before and after one message, named by its ref. truncated: true means "
+        "the farthest were left out for size: ask for fewer, or around one at the edge.",
         "context.around_message",
         {
             "group": _GROUP,
@@ -148,7 +157,7 @@ CONTEXT_TOOLS: tuple[ToolSpec, ...] = (
             "after": integer(0, 50),
         },
         ["group", "message"],
-        PAGE,
+        WINDOW,
         failures=CONTEXT_FAILURES,
         open_world=True,
     ),

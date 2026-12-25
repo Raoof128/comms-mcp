@@ -1,5 +1,6 @@
 """comms v0.3 Task D10: Telegram context sources chosen by capability (P §20, §12)."""
 
+import dataclasses
 from datetime import timedelta
 
 import pytest
@@ -80,3 +81,22 @@ def test_no_readable_source_is_refused(world):
     with pytest.raises(CommsError) as refused:
         engine.recent_for(grp, {"telegram_user": targets["telegram_user"]})
     assert refused.value.code == "NOT_AUTHORIZED"
+
+
+def test_the_message_a_message_answers_is_named_by_ref(world):
+    """R-CAT1: never by its provider id, and by the same ref the message itself carries."""
+    engine, sources = _engine(world, {C.HISTORY_READ: S.AVAILABLE})
+    grp, targets = _targets(world)
+    source = sources["telegram_user"]
+    read = source.read
+
+    def answering(query):
+        page = read(query)
+        first, *rest = page.items
+        items = ({**first, "reply_to_id": rest[0]["message_id"]}, *rest)
+        return dataclasses.replace(page, items=items)
+
+    source.read = answering
+    first, second, *_ = engine.recent_for(grp, targets, limit=3)["items"]
+    assert first["reply_to_ref"] == second["message_ref"]
+    assert "reply_to_id" not in first and "reply_to_ref" not in second

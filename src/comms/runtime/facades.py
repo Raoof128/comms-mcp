@@ -45,7 +45,7 @@ from comms.services.groups import GroupService
 from comms.services.handles import ContextHandles
 from comms.services.identity import IdentityService
 from comms.services.media import MediaService
-from comms.services.messages import MessageService, check_send_media
+from comms.services.messages import OPTIONS, MessageService, check_send_media
 from comms.services.mutations import CallContext
 from comms.services.registry import ServiceRegistry
 from comms.services.templates import TemplateService
@@ -102,6 +102,10 @@ def group_targets(conn: Any, group: str, actors: tuple[str, ...]) -> dict[str, P
 
 def _ctx(client: AuthenticatedClient) -> CallContext:
     return CallContext(client_ref=client.client_ref)
+
+
+def _dress(a: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: a[k] for k in OPTIONS if k in a}
 
 
 def _unbound(client: AuthenticatedClient, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -166,10 +170,43 @@ class _Facades:
         if kind == "recent":
             page = self.s.context.recent(group, target, limit=limit, cursor=cursor)
         elif kind == "members":
-            page = self.s.context.get(group, target, include=("members",))["members"]
+            page = self.s.context.members(group, target, cursor=cursor)
+        elif kind == "admins":
+            page = self.s.context.admins(group, target, cursor=cursor)
+        elif kind == "thread":  # the snapshot keeps the message's ref, never its provider id
+            page = self.s.context.thread(
+                group, target, self.message_id(str(args["message"]), target), limit=limit,
+                cursor=cursor,
+            )  # fmt: skip
         else:
             raise CommsError("STALE_HANDLE")
         return self.tokened(client, page, kind, group, actor, args)
+
+    def continued(
+        self, client: AuthenticatedClient, kind: str, a: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """The next page of a list whose own tool takes the ``cursor`` back. The token is bound
+        to the client, the kind, the group and the page size that made it; any other use is a
+        ``STALE_HANDLE``, never page one again."""
+        handle, position = self.s.handles.position(client.client_ref, a["cursor"])
+        snapshot = handle.snapshot
+        args = snapshot.get("args") or {}
+        if (
+            snapshot.get("kind") != kind
+            or snapshot.get("group") != a["group"]
+            or a.get("limit", args.get("limit")) != args.get("limit")
+            or snapshot["actor"] not in self.targets(a["group"])
+        ):
+            raise CommsError("STALE_HANDLE")
+        return self.run_page(
+            client, kind, a["group"], snapshot["actor"], args, cursor=position["cursor"]
+        )
+
+    def members_list(self, client: AuthenticatedClient, a: dict[str, Any]) -> dict[str, Any]:
+        if a.get("cursor") is not None:
+            return self.continued(client, "members", a)
+        target = self.reader(a["group"], Capability.MEMBER_LIST)
+        return self.run_page(client, "members", a["group"], target.actor, {})
 
     def whatsapp_invite(
         self, a: dict[str, Any], targets: Mapping[str, ProviderTarget]
@@ -220,7 +257,7 @@ class _Facades:
         return self.s.messages.send_media(
             _ctx(client), a["group"], targets, a["request_id"], kind=a["kind"],
             caption=a.get("caption"), data=data, mime=mime, media=a.get("media"),
-            actor=a.get("actor"),
+            actor=a.get("actor"), topic=a.get("topic"), options=_dress(a),
         )  # fmt: skip
 
     def media_upload(self, client: AuthenticatedClient, a: dict[str, Any]) -> dict[str, Any]:
@@ -414,6 +451,8 @@ class _Facades:
     # -- context ---------------------------------------------------------------------------
 
     def context_recent(self, client: AuthenticatedClient, a: dict[str, Any]) -> dict[str, Any]:
+        if a.get("cursor") is not None:
+            return self.continued(client, "recent", a)
         target = self.reader(a["group"])
         return self.run_page(
             client, "recent", a["group"], target.actor, {"limit": a.get("limit", 20)}
@@ -437,8 +476,16 @@ class _Facades:
             got["capabilities"] = self.s.capability.for_group(a["group"], self.targets(a["group"]))[
                 "actors"
             ]
-        return {k: {**v, "next_cursor": None} if isinstance(v, dict) and "items" in v else v
-                for k, v in got.items()}  # fmt: skip
+        # each part resumes with comms_context_page, so a part that was cut says so (D9)
+        kinds: dict[str, tuple[str, dict[str, Any]]] = {
+            "messages": ("recent", {"limit": a.get("message_limit", 20)}),
+            "members": ("members", {}),
+            "admins": ("admins", {}),
+        }
+        for part, (kind, args) in kinds.items():
+            if part in got:
+                got[part] = self.tokened(client, got[part], kind, a["group"], target.actor, args)
+        return got
 
     def around(self, client: AuthenticatedClient, a: dict[str, Any]) -> dict[str, Any]:
         target = self.reader(a["group"])
@@ -450,9 +497,8 @@ class _Facades:
 
     def thread(self, client: AuthenticatedClient, a: dict[str, Any]) -> dict[str, Any]:
         target = self.reader(a["group"])
-        page = self.s.context.thread(a["group"], target, self.message_id(a["message"], target),
-                                     limit=a.get("limit", 20))  # fmt: skip
-        return {**page, "next_cursor": None}
+        args = {"message": a["message"], "limit": a.get("limit", 20)}
+        return self.run_page(client, "thread", a["group"], target.actor, args)
 
     def search(self, client: AuthenticatedClient, a: dict[str, Any]) -> dict[str, Any]:
         groups = [(g, self.targets(g)) for g in a["groups"]]
@@ -462,7 +508,8 @@ class _Facades:
         return self.s.context.summarize_source(a["group"], self.targets(a["group"]))
 
     def message_get(self, client: AuthenticatedClient, a: dict[str, Any]) -> dict[str, Any]:
-        return self.around(client, {**a, "before": 0, "after": 0})
+        page = self.around(client, {**a, "before": 0, "after": 0})
+        return {k: v for k, v in page.items() if k != "truncated"}  # one message has no far end
 
     # -- groups and messages ------------------------------------------------------------------
 
@@ -494,12 +541,14 @@ class _Facades:
     def send(self, client: AuthenticatedClient, a: dict[str, Any]) -> dict[str, Any]:
         return self.s.messages.send(
             _ctx(client), a["group"], self.targets(a["group"]), a["text"], a["request_id"],
-            actor=a.get("actor"), reply_to=a.get("message"),
+            actor=a.get("actor"), reply_to=a.get("message"), topic=a.get("topic"),
+            options=_dress(a),
         )  # fmt: skip
 
     def edit(self, client: AuthenticatedClient, a: dict[str, Any]) -> dict[str, Any]:
         return self.s.messages.edit(_ctx(client), a["group"], self.targets(a["group"]),
-                                    a["message"], a["text"], a["request_id"], actor=a.get("actor"))  # fmt: skip
+                                    a["message"], a["text"], a["request_id"], actor=a.get("actor"),
+                                    options=_dress(a))  # fmt: skip
 
     def delete(self, client: AuthenticatedClient, a: dict[str, Any]) -> dict[str, Any]:
         return self.s.messages.delete(
@@ -612,7 +661,7 @@ class _Facades:
             "group.get": lambda cl, a: s.groups.get(a["group"]),
             "group.context": lambda cl, a: self.context_get(cl, {**a, "include": ["messages", "members", "admins"]}),
             "group.capabilities": lambda cl, a: s.capability.for_group(a["group"], self.targets(a["group"])),
-            "group.members_list": lambda cl, a: self.run_page(cl, "members", a["group"], self.reader(a["group"], Capability.MEMBER_LIST).actor, {}),
+            "group.members_list": self.members_list,
             "group.admins_list": lambda cl, a: {**(g := self.context_get(cl, {**a, "include": ["admins"]}))["admins"]},
             **{f"group.member_{t}": self.member(f"group.member.{t}")
                for t in ("add", "invite", "remove", "ban", "unban", "restrict", "unrestrict")},
@@ -734,11 +783,14 @@ class _Facades:
             "instagram.conversation_list": lambda cl, a: self.instagram().conversation_list(cl.client_ref, a),
             "instagram.conversation_messages": lambda cl, a: self.instagram().conversation_messages(a),
             "instagram.publish_quota": lambda cl, a: self.instagram().publish_quota(a),
+            "instagram.container_status": lambda cl, a: self.instagram().container_status(a),
             "instagram.publish_preview": lambda cl, a: self.instagram().publish_preview(a),
             "instagram.container_create": lambda cl, a: self.instagram().container_create(cl.client_ref, a),
             "instagram.carousel_create": lambda cl, a: self.instagram().carousel_create(cl.client_ref, a),
             "instagram.publish": lambda cl, a: self.instagram().publish(cl.client_ref, a),
             "instagram.comment_reply": lambda cl, a: self.instagram().comment_reply(cl.client_ref, a),
+            "instagram.comment_create": lambda cl, a: self.instagram().comment_create(cl.client_ref, a),
+            "instagram.private_reply": lambda cl, a: self.instagram().private_reply(cl.client_ref, a),
             "instagram.comment_hide": lambda cl, a: self.instagram().comment_hide(cl.client_ref, a),
             "instagram.comments_enabled_set": lambda cl, a: self.instagram().comments_enabled_set(cl.client_ref, a),
             "instagram.comment_delete": lambda cl, a: self.instagram().comment_delete(cl.client_ref, a),

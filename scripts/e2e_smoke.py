@@ -2221,7 +2221,7 @@ def phase_v03_daemon(ledger: Ledger) -> None:
     )
     ledger.run(
         area,
-        "instagram: all 24 tools succeed over HTTP with schema-valid results against the scripted Graph, Stories included",
+        "instagram: all 27 tools succeed over HTTP with schema-valid results against the scripted Graph, Stories included",
         lambda: verdict("ig_tools_end_to_end"),
     )
     ledger.run(

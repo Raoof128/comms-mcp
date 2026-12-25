@@ -16,6 +16,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -99,7 +100,21 @@ class Daemon:
                     break
             time.sleep(0.1)
             os.write(master, (secret + "\n").encode())
-            out, err = proc.communicate(timeout=90)
+
+            # getpass turns echo back on with TCSAFLUSH, which on macOS waits until what it wrote
+            # has been read: with nobody reading the terminal, the command never ends
+            def drain() -> None:
+                with contextlib.suppress(OSError):  # the terminal is gone with the child
+                    while os.read(master, 1024):
+                        pass
+
+            threading.Thread(target=drain, daemon=True).start()
+            try:
+                out, err = proc.communicate(timeout=90)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                raise AssertionError(f"comms {' '.join(argv)}: no end in 90 s") from None
         finally:
             for fd in (master, slave):
                 if fd >= 0:
@@ -542,12 +557,15 @@ def drive_instagram(root: Path) -> dict[str, Any]:
         children = [call("container_create", {"kind": "carousel_image", "url": image["url"]})
                     .get("container") for _ in range(2)]  # fmt: skip
         call("carousel_create", {"children": children})
+        checked = call("container_status", {"container": container})  # R-CAT1
         published = call("publish", {"container": container})
         story = call("container_create", {"kind": "story_video", "url": image["url"]}).get(
             "container"
         )  # proposed A49, R-IG10: a Story
         shared = call("publish", {"container": story})
         call("comment_reply", {"comment": comment, "text": "Thanks!"})
+        call("comment_create", {"media": media, "text": "From the studio"})
+        call("private_reply", {"comment": comment, "text": "Thanks for the comment"})
         call("comment_hide", {"comment": comment, "hide": True})
         call("comments_enabled_set", {"media": media, "enabled": False})
         call("comment_delete", {"comment": comment})
@@ -556,7 +574,8 @@ def drive_instagram(root: Path) -> dict[str, Any]:
         bad_results = {n: b.get("result") for n, b in seen.items()
                        if "result" in b and b["result"] != "SUCCEEDED"}  # fmt: skip
         out["ig_tools_end_to_end"] = (
-            not wrong and not bad_results and sorted(seen) == sorted(names) and len(names) == 24
+            not wrong and not bad_results and sorted(seen) == sorted(names) and len(names) == 27
+            and checked.get("ready") is True
             and str(published.get("media", "")).startswith("igm_")
             and str(shared.get("media", "")).startswith("igm_")
         ) or {**wrong, **bad_results, "missing": sorted(set(names) - set(seen))}  # fmt: skip

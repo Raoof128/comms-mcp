@@ -218,7 +218,7 @@ ADMIN_TOOLS: tuple[ToolSpec, ...] = (
     _admin(
         "group_permissions_set",
         "Set default permissions",
-        "Set the group's default member permissions exactly.",
+        "Set the group's default member permissions exactly: one not named is turned off.",
         C.CHAT_SET_PERMISSIONS,
         {"permissions": PERMISSIONS},
         ["permissions"],

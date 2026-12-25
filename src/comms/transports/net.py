@@ -11,9 +11,12 @@ from __future__ import annotations
 import hashlib
 import time
 from dataclasses import dataclass, field
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+
+from comms.core.turn import provider_io
 
 __all__ = [
     "MAX_DOWNLOAD_BYTES",
@@ -69,13 +72,14 @@ def read_capped(response: httpx.Response, *, limit: int, deadline: float) -> byt
     """The one bounded read of a streamed body (G8, A47 Gx12): stops past ``limit`` bytes or
     ``deadline`` (``time.monotonic``) rather than holding whatever the server sends."""
     chunks, size = [], 0
-    for chunk in response.iter_bytes():
-        size += len(chunk)
-        if size > limit:
-            raise DownloadRefused("PROVIDER_UNSUPPORTED")  # larger than any download may be
-        if time.monotonic() > deadline:
-            raise DownloadRefused("PROVIDER_UNAVAILABLE")
-        chunks.append(chunk)
+    with provider_io():
+        for chunk in response.iter_bytes():
+            size += len(chunk)
+            if size > limit:
+                raise DownloadRefused("PROVIDER_UNSUPPORTED")  # larger than any download may be
+            if time.monotonic() > deadline:
+                raise DownloadRefused("PROVIDER_UNAVAILABLE")
+            chunks.append(chunk)
     return b"".join(chunks)
 
 
@@ -107,12 +111,20 @@ class _Pinned(httpx.BaseTransport):
         self._inner.close()
 
 
+class _Client(httpx.Client):
+    """Every provider request is sent here, so the one hand-over of the database is too (R-TG6)."""
+
+    def send(self, *args: Any, **kwargs: Any) -> httpx.Response:
+        with provider_io():
+            return super().send(*args, **kwargs)
+
+
 def pinned_client(
     allowed_origin: str, *, timeout: float, transport: httpx.BaseTransport | None = None
 ) -> httpx.Client:
     """An ``httpx.Client`` bound to one origin; ``transport`` is the injected network seam."""
     origin = _origin(allowed_origin)
-    return httpx.Client(
+    return _Client(
         transport=_Pinned(origin, transport or httpx.HTTPTransport(retries=0)),
         timeout=timeout,
         follow_redirects=False,
@@ -160,7 +172,7 @@ def suffix_pinned_client(
 ) -> httpx.Client:
     """A client that reaches only hosts under ``suffixes`` (checked on every request), never
     follows a redirect itself, and ignores the environment. For the Meta media downloader."""
-    return httpx.Client(
+    return _Client(
         transport=_SuffixPinned(suffixes, transport or httpx.HTTPTransport(retries=0)),
         timeout=timeout,
         follow_redirects=False,

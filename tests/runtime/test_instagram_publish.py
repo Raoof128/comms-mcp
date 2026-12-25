@@ -256,11 +256,11 @@ def test_publish_resolves_by_status_after_crash(world):
     assert len(_posts(world, PUBLISH_PATH)) == 1
 
 
-def test_publish_of_an_unrecorded_published_container_is_unknown(world):
+def test_publish_of_an_unrecorded_published_container_names_no_media(world):
     container = _create(world)["container"]
     _status(world, CREATION, "PUBLISHED")  # published elsewhere; comms never saw the media id
     out = _publish(world, container)
-    assert (out["result"], out["media"]) == ("OUTCOME_UNKNOWN", None)
+    assert (out["result"], out["media"]) == ("SUCCEEDED", None)
     assert _posts(world, PUBLISH_PATH) == []
 
 
@@ -394,3 +394,50 @@ def test_a_story_with_a_caption_is_refused_before_meta(world):
         _create(world, {"kind": "story_image", "url": "https://cdn.example.com/s.jpg",
                         "caption": "Not on a Story"})  # fmt: skip
     assert refused.value.code == "INVALID_ARGUMENT" and _posts(world) == []
+
+
+# -- R-IG12: caption spacing; R-CAT1: the container's own status --------------------------------
+
+
+def test_the_preview_shows_exactly_the_caption_the_create_posts(world):
+    given = {**IMAGE, "caption": "One\\n\\nTwo\\n\\n#tag"}  # escaped twice by the client
+    preview = _valid("publish_preview", world["service"].publish_preview(
+        {"account": "main", "create": "container_create", **given}))  # fmt: skip
+    assert preview["untrusted_text"] == "One\n\nTwo\n\n#tag"
+    assert (preview["caption_lines"], preview["caption_paragraphs"]) == (3, 3)
+    assert preview["caption_warning"] is None
+    out = _create(world, given, preview_digest=preview["preview_digest"])
+    assert out["result"] == "SUCCEEDED"
+    (post,) = _posts(world, MEDIA_PATH)
+    assert json.loads(post.content)["caption"] == preview["untrusted_text"]
+
+
+def test_the_preview_warns_that_lines_will_read_as_one_block(world):
+    preview = world["service"].publish_preview(
+        {"account": "main", "create": "container_create", **IMAGE, "caption": "One\nTwo\n#tag"}
+    )
+    assert preview["caption_warning"] == "NO_BLANK_LINES"
+    assert preview["untrusted_text"] == "One\nTwo\n#tag"  # warned about, never rewritten
+
+
+@pytest.mark.parametrize(
+    ("status", "ready"),
+    [("IN_PROGRESS", False), ("FINISHED", True), ("ERROR", False), ("x", False)],
+)
+def test_container_status_reads_and_publishes_nothing(world, status, ready):
+    container = _create(world)["container"]
+    _status(world, CREATION, status)
+    before = len(_posts(world))
+    out = _valid("container_status", world["service"].container_status(
+        {"account": "main", "container": container}))  # fmt: skip
+    assert (out["ready"], out["media"], out["kind"]) == (ready, None, "image")
+    assert out["status"] == (None if status == "x" else status) and len(_posts(world)) == before
+    assert CREATION not in json.dumps(out)
+
+
+def test_container_status_names_the_published_post(world):
+    container = _create(world)["container"]
+    _status(world, CREATION, "FINISHED")
+    media = _publish(world, container)["media"]
+    out = world["service"].container_status({"account": "main", "container": container})
+    assert (out["status"], out["ready"], out["media"]) == ("PUBLISHED", False, media)

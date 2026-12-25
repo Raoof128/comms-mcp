@@ -4,8 +4,7 @@
 Pure: each entry returns the checked spec the adapter builds its one RPC from (the rules are
 ``chat_specs``, shared with the bot). ``group.delete`` is destructive and resolve-only (O7);
 ``group.migrate`` applies to basic groups only. ``group.create`` has no destination and is
-``UserAdmin.create_group``. Setting the chat photo needs an upload and comes with the Part D
-media path.
+``UserAdmin.create_group``. The chat photo (G8) is checked here and uploaded by the adapter.
 """
 
 from __future__ import annotations

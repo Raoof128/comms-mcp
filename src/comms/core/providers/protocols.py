@@ -83,6 +83,7 @@ class ContextPage:
     items: tuple[Mapping[str, Any], ...]
     provenance: str  # telegram_live | telegram_local | whatsapp_webhook_archive | campaign_store
     next_cursor: str | None = None
+    truncated: bool = False  # R-CAT2: a window around one message lost its far ends to the caps
 
 
 @dataclass(frozen=True)

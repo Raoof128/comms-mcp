@@ -16,7 +16,7 @@ from comms.runtime.instagram import InstagramService
 from comms.services.mutations import MutationCrash, MutationExecutor
 from comms.transports.instagram.messages import Throttle
 from tests.core.campaign_helpers import NOW
-from tests.transports.instagram.fakes import USERNAME
+from tests.transports.instagram.fakes import USER_ID, USERNAME
 from tests.transports.instagram.world import CLIENT, ig_world
 
 SPECS = {s.name: s for s in TOOL_CATALOG}
@@ -276,3 +276,58 @@ def test_records_never_hold_text_or_ids(world):
     assert "SECRET-REPLY-TEXT" not in rows and REPLY_ID not in rows and COMMENT_ID not in rows
     assert records.find(world["conn"], CLIENT, "req_" + "a" * 26) is None
     assert timeutil.iso(NOW)  # the world's clock is the campaign helpers' NOW
+
+
+# -- R-CAT1: a comment on a post, and a private reply -------------------------------------------
+
+
+def test_a_comment_on_a_post_is_posted_to_the_media_and_named(world):
+    media, _comment, _person = _seed(world)
+    world["fake"].routes[("POST", f"/v25.0/{MEDIA_ID}/comments")] = _json(200, {"id": REPLY_ID})
+    out = _valid("comment_create", world["service"].comment_create(CLIENT, {
+        "account": "main", "media": media, "text": "One\\n\\nTwo", "request_id": _req()}))  # fmt: skip
+    assert out["result"] == "SUCCEEDED" and out["comment"].startswith("igc_")
+    (post,) = _writes(world)
+    assert json.loads(post.content) == {"message": "One\n\nTwo"}
+
+
+def _private(world, comment, **extra):
+    return _valid("private_reply", world["service"].private_reply(CLIENT, {
+        "account": "main", "comment": comment, "text": "Thanks!", "request_id": _req(), **extra}))  # fmt: skip
+
+
+def _commented(world, ago):
+    at = (NOW - ago).strftime("%Y-%m-%dT%H:%M:%S+0000")
+    world["fake"].routes[("GET", f"/v25.0/{COMMENT_ID}")] = _json(200, {"timestamp": at})
+
+
+def test_a_private_reply_goes_to_the_comment_once(world):
+    _media, comment, _person = _seed(world)
+    _commented(world, timedelta(days=6))
+    world["fake"].routes[("POST", f"/v25.0/{USER_ID}/messages")] = _json(
+        200, {"recipient_id": IGSID, "message_id": "aWdfZAG1faXRlbToxOk0000"}
+    )
+    request = _req()
+    first = _private(world, comment, request_id=request)
+    again = _private(world, comment, request_id=request)
+    assert first["result"] == "SUCCEEDED" and again["replayed"] is True
+    (post,) = _writes(world)
+    assert json.loads(post.content) == {
+        "recipient": {"comment_id": COMMENT_ID}, "message": {"text": "Thanks!"},
+    }  # fmt: skip
+
+
+def test_a_private_reply_after_seven_days_sends_nothing(world):
+    _media, comment, _person = _seed(world)
+    _commented(world, timedelta(days=7))
+    out = _private(world, comment)
+    assert (out["result"], out["code"]) == ("FAILED", "WINDOW_CLOSED") and _writes(world) == []
+
+
+def test_text_that_is_only_space_is_refused(world):
+    media, _comment, _person = _seed(world)
+    with pytest.raises(CommsError) as refused:
+        world["service"].comment_create(
+            CLIENT, {"account": "main", "media": media, "text": "\\n \\n", "request_id": _req()}
+        )
+    assert refused.value.code == "INVALID_ARGUMENT" and _writes(world) == []

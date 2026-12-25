@@ -40,6 +40,7 @@ from comms.core.audit.integrity import latch_degraded
 from comms.core.delivery.engine import ExecutorLease
 from comms.runtime.adapters import UPDATE_OWNER
 from comms.runtime.assemble import AdaptersFactory, assemble_runtime, production_adapters
+from comms.runtime.lanes import Lanes
 from comms.runtime.operator import LegacySide
 from comms.runtime.operator.cutover import CUTOVER_PENDING
 from comms.runtime.paths import CommsPaths
@@ -52,6 +53,7 @@ __all__ = ["CommsServer", "CommsStartRefused", "legacy_side"]
 _logger = logging.getLogger("comms.serve")
 
 Handler = Callable[[dict[str, Any]], Any]
+STOP_WAIT_S = 10.0  # for calls already with a provider when the daemon stops
 
 
 class CommsStartRefused(Exception):
@@ -128,6 +130,8 @@ class CommsServer:
     _workers_stop: asyncio.Event | None = None
     _webhook_served: bool = False
     _loop: asyncio.AbstractEventLoop | None = None
+    _lanes: Lanes | None = None
+    _operator: Handler | None = None
 
     def __repr__(self) -> str:
         return "CommsServer(<redacted>)"
@@ -150,6 +154,7 @@ class CommsServer:
         self._state = state
         if current_phase(state.conn)[0] != "COMPLETE":
             latch_degraded(state.conn, reason=CUTOVER_PENDING, now=_now())
+        lanes = self._lanes = Lanes(state.conn.turn)
         lease = ExecutorLease(self.lock)
         startup_recovery(state, lease, now=_now())
         factory = self.adapters_factory or production_adapters(
@@ -170,6 +175,7 @@ class CommsServer:
                 monotonic=time.monotonic,
                 legacy=legacy,
                 reload=self.reload,
+                run=lanes.run,
             )
 
         self._assemble, self._lease = assemble, lease
@@ -178,7 +184,13 @@ class CommsServer:
         self._bind_updates(assembled.adapters)
         runtime = assembled.runtime
         self._dispatcher = runtime.dispatcher
-        self.admin_handlers = runtime.admin_handlers
+        # An operator command runs on this thread between two writes: it may use the loop-bound
+        # legacy database, or reload and start tasks. The workers' own use is already exclusive.
+        operator = self._operator = runtime.admin_handlers["operator"]
+        self.admin_handlers = {
+            **runtime.admin_handlers,
+            "operator": lambda args: lanes.exclusive(lambda: operator(args)),
+        }
         self.control_handlers = runtime.control_handlers
         apps = [(runtime.listeners.local, settings.local_port)]
         if runtime.listeners.remote is not None and settings.remote is not None:
@@ -203,16 +215,26 @@ class CommsServer:
         if self._workers_stop is not None:
             self._workers_stop.set()  # the previous generation finishes its step and returns
         self._workers_stop = asyncio.Event()
-        operator = self.admin_handlers.get("operator")
+        operator = self._operator
         maintenance = None
         if self.legacy_conn is not None and operator is not None:
 
             def maintenance() -> Any:  # the same handler the owner's `retention run` reaches
                 return operator({"command": ["retention", "run"]})
 
+        refresh_tokens = None
+        if operator is not None and adapters.instagram is not None:
+
+            def refresh_tokens() -> None:  # the handler `token refresh --due` reaches
+                command = ["transport", "instagram", "token", "refresh"]
+                for result in operator({"command": command, "due": True})["results"]:
+                    if not result["refreshed"]:  # the account's doctor names it; never a token
+                        _logger.warning("instagram_token_refresh_failed")
+
         workers: Workers = build_workers(
-            self._state, adapters, self._lease, clock=_now, maintenance=maintenance
-        )
+            self._state, adapters, self._lease, clock=_now, maintenance=maintenance,
+            refresh_tokens=refresh_tokens, lanes=self._lanes,
+        )  # fmt: skip
         self._tasks.append(asyncio.create_task(self._supervise(workers, self._workers_stop)))
 
     async def _supervise(self, workers: Workers, generation: asyncio.Event) -> None:
@@ -273,6 +295,8 @@ class CommsServer:
         for task in self._tasks:
             with contextlib.suppress(Exception, asyncio.CancelledError):
                 await asyncio.wait_for(task, timeout=10)
+        if self._lanes is not None and not await self._lanes.close(timeout=STOP_WAIT_S):
+            _logger.warning("stopped_with_a_call_out")  # startup recovery settles it
         if self._state is not None:
             self._state.conn.close()
             self._state = None

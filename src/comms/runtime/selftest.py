@@ -318,7 +318,13 @@ class _InstagramGraph:
             body = {"id": made}
         elif method == "POST" and node == SELFTEST_IG_USER and edge == "messages":
             body = {"recipient_id": _IG_PERSON, "message_id": _IG_MESSAGE + "R"}
-        elif method == "POST" and node == _IG_COMMENT and edge == "replies":
+        elif method == "GET" and node == _IG_COMMENT and edge is None:  # R-CAT1: its age
+            stamp = datetime.fromtimestamp(time.time() - 3600, UTC)
+            body = {"id": node, "timestamp": stamp.strftime("%Y-%m-%dT%H:%M:%S+0000")}
+        elif method == "POST" and (
+            (node == _IG_COMMENT and edge == "replies")
+            or (node in self.media and edge == "comments")
+        ):
             body = {"id": str(next(self._ids))}
         elif method in ("POST", "DELETE") and node in (_IG_COMMENT, *self.media) and edge is None:
             body = ok

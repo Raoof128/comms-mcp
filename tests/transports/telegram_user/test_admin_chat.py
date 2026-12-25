@@ -105,10 +105,15 @@ def _invoke(tmp_path, script, cap, args, target=SUPER):
         ),
         (
             C.CHAT_SET_PERMISSIONS,
-            {"permissions": {"can_send_messages": False}},
+            {"permissions": {"can_send_messages": True}},
             SUPER,
             "messages.EditChatDefaultBannedRightsRequest",
-            lambda r: r.banned_rights.send_messages is True and not r.banned_rights.view_messages,
+            lambda r: (
+                not r.banned_rights.send_messages
+                and not r.banned_rights.view_messages
+                and r.banned_rights.pin_messages is True  # not named: off, never for everyone
+                and r.banned_rights.change_info is True
+            ),
         ),
         (
             C.INVITE_EDIT,

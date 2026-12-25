@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -132,14 +132,28 @@ class BotApi:
         self, method: str, params: Mapping[str, Any], *, timeout: float | None = None
     ) -> BotResponse:
         """One call. ``timeout`` overrides the client's for this request (the long poll)."""
+        return self._post(
+            method,
+            lambda: {"json": dict(params)},
+            timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout,
+        )
+
+    def call_multipart(
+        self, method: str, params: Mapping[str, Any], files: Mapping[str, Any]
+    ) -> BotResponse:
+        """One multipart call (G8: ``setChatPhoto``); classified as ``call`` is. A field that is
+        not text goes as JSON, which is how the Bot API reads entities and booleans."""
+        fields = {k: v if isinstance(v, str) else json.dumps(v) for k, v in params.items()}
+        return self._post(method, lambda: {"data": fields, "files": dict(files)})
+
+    def _post(self, method: str, body: Callable[[], dict[str, Any]], **options: Any) -> BotResponse:
+        """The one request. ``body`` is built only after the method is allowed."""
         if method not in BOT_METHODS:
             raise BotRefused("the bot api method is not allowed")
         stage: Literal["not_sent", "ambiguous"] | None = None
         try:
             response = self._client.post(
-                f"{BOT_ORIGIN}/bot{self._token}/{method}",
-                json=dict(params),
-                timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout,
+                f"{BOT_ORIGIN}/bot{self._token}/{method}", **body(), **options
             )
         except (httpx.ConnectError, httpx.ConnectTimeout):
             stage = "not_sent"
@@ -147,31 +161,6 @@ class BotApi:
             stage = "ambiguous"
         if stage is not None:
             raise BotTransportError(stage)  # outside the handler: no chained, URL-bearing error
-        try:
-            envelope = json.loads(response.content)
-        except ValueError:
-            envelope = None
-        return BotResponse(response.status_code, envelope if isinstance(envelope, dict) else None)
-
-    def call_multipart(
-        self, method: str, params: Mapping[str, Any], files: Mapping[str, Any]
-    ) -> BotResponse:
-        """One multipart call (G8: ``setChatPhoto``); classified as ``call`` is."""
-        if method not in BOT_METHODS:
-            raise BotRefused("the bot api method is not allowed")
-        stage: Literal["not_sent", "ambiguous"] | None = None
-        try:
-            response = self._client.post(
-                f"{BOT_ORIGIN}/bot{self._token}/{method}",
-                data={k: str(v) for k, v in params.items()},
-                files=dict(files),
-            )
-        except (httpx.ConnectError, httpx.ConnectTimeout):
-            stage = "not_sent"
-        except httpx.HTTPError:
-            stage = "ambiguous"
-        if stage is not None:
-            raise BotTransportError(stage)
         try:
             envelope = json.loads(response.content)
         except ValueError:

@@ -22,7 +22,7 @@ from comms.core.campaigns.binding import identity_binding
 from comms.core.delivery.commitment import commit_context
 from comms.core.errors import CommsError
 from comms.core.keys.slots import KeySlotError, KeySlotStore, load_active
-from comms.mcp.dispatch import Dispatcher
+from comms.mcp.dispatch import Dispatcher, Runner
 from comms.mcp.http import lease_authenticator
 from comms.mcp.oauth.server import Built, OAuthSettings, build_oauth
 from comms.runtime.adapters import Adapters
@@ -150,6 +150,7 @@ def build_comms_runtime(
     remote: RemoteConfig | None = None,
     legacy: LegacySide | None = None,
     operator_fields: Mapping[str, Any] | None = None,
+    run: Runner | None = None,
 ) -> CommsRuntime:
     capability = CapabilityService(adapters.capability, clock=clock)
     executor = MutationExecutor(writer, adapters.admin)
@@ -222,12 +223,13 @@ def build_comms_runtime(
         local_port=local_port,
         remote=remote_listener,
         webhook=adapters.webhook,
+        run=run,
     )
     return CommsRuntime(
         services=services,
         dispatcher=dispatcher,
         admin_handlers={
-            "tool call": tool_call_handler(dispatcher),
+            "tool call": tool_call_handler(dispatcher, run),
             "operator": operator_handler(
                 OperatorContext(
                     writer=writer,

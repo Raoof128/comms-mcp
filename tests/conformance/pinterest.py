@@ -56,12 +56,12 @@ def capability_writes_follow_the_comms_json_ceiling(mode: Mode) -> None:
 def reads_fence_provider_text_and_never_show_an_id(mode: Mode) -> None:
     world = _world(mode)
     world["fake"].route("GET", "/v5/pins", 200, {"items": [{"id": "1100000000000000001", "title": _TITLE,
-                                                             "description": "d"}], "bookmark": "bm"})  # fmt: skip
+                                                             "description": "d"}], "bookmark": "BOOKMARK-1"})  # fmt: skip
     out = world["service"].pin_list(CLIENT, {})
     assert out["items"][0]["untrusted"][
         "title"
     ] == _TITLE and "1100000000000000001" not in json.dumps(out)
-    assert out["next_cursor"].startswith("cur_") and "bm" not in json.dumps(out)
+    assert out["next_cursor"].startswith("cur_") and "BOOKMARK-1" not in json.dumps(out)
     try:
         world["service"].pin_list(OTHER, {"cursor": out["next_cursor"]})
     except CommsError as refused:

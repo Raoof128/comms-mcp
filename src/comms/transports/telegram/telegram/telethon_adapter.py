@@ -1,4 +1,4 @@
-"""The only module that imports Telethon (spec §36, §37; design §3.1-§3.3).
+"""The Telethon session, and the only module that sends (spec §36, §37; design §3.1-§3.3).
 
 An allowlisted capability surface, not a convenience wrapper. The gateway
 owns the MTProto boundary: ``_GatewayClient._call`` sends each request once,
@@ -6,7 +6,12 @@ with no retry, sleep, flood cache or hidden migrate RPC, and only if the
 current operation's allowlist names it and its work budget pays for it.
 Telethon's login helpers are never used (they retry, resend and pull
 updates on their own). ``InputPeer``s come only from the local entity
-cache. Telethon objects never leave this module.
+cache.
+
+Its pure parts live beside it: ``mtproto_rpcs`` (what each operation may send), ``mtproto_admin``
+(request builders and rights), ``mtproto_views`` (neutral views) and ``mtproto_refusals`` (what a
+refusal means). The last three also import Telethon, no other module does, and Telethon objects
+never leave the four.
 """
 
 from __future__ import annotations
@@ -14,17 +19,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fcntl
-import inspect
 import os
 import secrets
 import stat
 from collections.abc import Callable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any
 
 from telethon import TelegramClient, errors, events, utils
 from telethon import password as srp
@@ -34,16 +38,63 @@ from comms.core.providers.capability import Capability
 from comms.core.providers.media import image_type, neutral_name
 from comms.core.providers.protocols import ProviderResult
 from comms.transports.net import DownloadRefused
-from comms.transports.telegram.admin_profiles import MTPROTO_RIGHT, PROFILES
 from comms.transports.telegram.peers import unmark_chat_id
 from comms.transports.telegram.telegram.deadline import (
     Deadline,
     DeadlineExceeded,
     FairScheduler,
     WorkBudget,
-    WorkBudgetExceeded,
 )
 from comms.transports.telegram.telegram.errors import GatewayError
+from comms.transports.telegram.telegram.mtproto_admin import (
+    _ADMIN_BUILDERS,
+    _BANNED_FOR_PERMISSION,
+    _CREATED_REF,
+    _ROLE,
+    _channel_rights,
+    _chat_rights,
+    _delete_scope,
+    _entities,
+    _flags,
+    _replied,
+    _standing,
+)
+from comms.transports.telegram.telegram.mtproto_refusals import (
+    _ADMIN_OUTCOMES,
+    _ALREADY_SET_MESSAGES,
+    _MEDIA_REFUSED,
+    _SEND_REFUSED,
+    _SEND_REFUSED_MESSAGES,
+    _named,
+    _never_sent,
+    _PeerMissing,
+    translate,
+)
+from comms.transports.telegram.telegram.mtproto_rpcs import (
+    ADMIN_RPCS,
+    OPERATIONS,
+    READ_RPCS,
+    REVIEWED_REQUESTS,
+    SESSION_RPCS,
+    UPDATE_RPCS,
+    WRITE_RPCS,
+    capability_operation,
+    qualified,
+)
+from comms.transports.telegram.telegram.mtproto_views import (
+    DialogView,
+    MessageView,
+    SearchPage,
+    _belongs,
+    _media_facts,
+    _message_view,
+    _OneUpdate,
+    _page_end,
+    _uploaded_media,
+    _views,
+    identity_of,
+    neutral_updates,
+)
 from comms.transports.telegram.telegram.rights import SelfRights
 from comms.transports.telegram.telegram.send_attempt import SendAttempt, SendRefused
 from comms.transports.telegram.telegram.updates_view import NeutralUpdate
@@ -69,198 +120,6 @@ __all__ = [
     "qualified",
     "translate",
 ]
-
-# Design §3.3 as revised by the gauntlet: every request class the gateway may
-# put on the wire, per operation. Each is classified for side effects in
-# docs/verification/telegram-rpc-review.md. Nothing else is ever sent.
-OPERATIONS: dict[str, frozenset[str]] = {
-    "admin.login": frozenset(
-        {
-            "auth.SendCodeRequest",
-            "auth.SignInRequest",
-            "account.GetPasswordRequest",
-            "auth.CheckPasswordRequest",
-            "help.GetConfigRequest",  # the explicit, budgeted DC switch reads the DC list
-        }
-    ),
-    "admin.status": frozenset({"updates.GetStateRequest", "users.GetUsersRequest"}),
-    "admin.discover": frozenset({"messages.GetDialogsRequest"}),
-    # comms v0.3 B14: the one administrative RPC. One send, never retried, only from the
-    # auth handler's revoke flow (telegram/admin_rpc.py); no read path may carry it.
-    "admin.revoke": frozenset({"auth.LogOutRequest"}),
-    "mcp.retrieval": frozenset(
-        {
-            "messages.GetPeerDialogsRequest",
-            "messages.GetHistoryRequest",
-            "messages.GetMessagesRequest",
-            "channels.GetMessagesRequest",
-            "messages.GetRepliesRequest",  # 4c: get_context inside a forum topic
-            "messages.SearchRequest",  # 4c: per-peer search, never SearchGlobal
-        }
-    ),
-    # A47 (H3): a Telegram file, by its message. The message is fetched again for a fresh file
-    # reference, then upload.getFile in slices; a file on another DC is fetched over Telethon's
-    # borrowed sender, whose creation sends help.getConfig (an empty DC cache) and
-    # auth.exportAuthorization through this same allowlist (Gx1). auth.importAuthorization goes
-    # raw on the new sender inside InvokeWithLayer, pinned by tests/telegram/test_update_rpcs.py.
-    # A47 (Gf6): the one part upload, shared by a group's photo (G8) and a media send (H4);
-    # its own operation, so no write or admin set holds the other's requests
-    "file.upload": frozenset({"upload.SaveFilePartRequest", "upload.SaveBigFilePartRequest"}),
-    "media.download": frozenset(
-        {
-            "messages.GetMessagesRequest",
-            "channels.GetMessagesRequest",
-            "upload.GetFileRequest",
-            "auth.ExportAuthorizationRequest",
-            "help.GetConfigRequest",
-        }
-    ),
-}
-# comms v0.3 C14 (A21): the request classes each capability may put on the wire for the user
-# actor, in three disjoint sets. Each capability is its own operation, so the recorder allows
-# exactly that capability's classes and nothing else. Classified in telegram-rpc-review.md.
-READ_RPCS: Mapping[Capability, frozenset[str]] = MappingProxyType(
-    {
-        Capability.HISTORY_READ: frozenset(
-            {
-                "messages.GetHistoryRequest",
-                "messages.GetMessagesRequest",
-                "channels.GetMessagesRequest",
-                "messages.GetRepliesRequest",
-            }
-        ),
-        Capability.HISTORY_SEARCH: frozenset({"messages.SearchRequest"}),
-        Capability.MEMBER_LIST: frozenset(
-            {"channels.GetParticipantsRequest", "messages.GetFullChatRequest"}
-        ),
-        Capability.MEMBER_GET: frozenset(
-            {
-                "channels.GetParticipantRequest",
-                "messages.GetFullChatRequest",
-                # R-TG2: getParticipant may omit the channel from ``chats`` (a creator's own
-                # answer did, live); the channel's kind, forum flag and defaults then come from
-                # one peer-dialog read, already reviewed for retrieval.
-                "messages.GetPeerDialogsRequest",
-            }
-        ),
-        Capability.ADMIN_LIST: frozenset(
-            {"channels.GetParticipantsRequest", "messages.GetFullChatRequest"}
-        ),
-        Capability.ADMIN_LOG_READ: frozenset({"channels.GetAdminLogRequest"}),
-        Capability.INVITE_LIST: frozenset({"messages.GetExportedChatInvitesRequest"}),
-        Capability.JOIN_REQUEST_LIST: frozenset({"messages.GetChatInviteImportersRequest"}),
-        Capability.TOPIC_LIST: frozenset(
-            {"messages.GetForumTopicsRequest", "messages.GetForumTopicsByIDRequest"}  # G6
-        ),
-    }
-)
-WRITE_RPCS: Mapping[Capability, frozenset[str]] = MappingProxyType(
-    {
-        Capability.MESSAGE_SEND: frozenset({"messages.SendMessageRequest"}),
-        Capability.MESSAGE_EDIT: frozenset({"messages.EditMessageRequest"}),
-        Capability.MESSAGE_DELETE: frozenset(
-            {"messages.DeleteMessagesRequest", "channels.DeleteMessagesRequest"}
-        ),
-        Capability.MESSAGE_FORWARD: frozenset({"messages.ForwardMessagesRequest"}),
-        Capability.MESSAGE_PIN: frozenset({"messages.UpdatePinnedMessageRequest"}),
-        # A47 (the owner lifted one prohibition): a person's conversation, and nothing else;
-        # channels.readHistory and every other read-acknowledge request stay absent
-        Capability.MESSAGE_MARK_READ: frozenset({"messages.ReadHistoryRequest"}),
-        # A47 (H4): the file's parts, then the keyed send; a held file's message is fetched
-        # again under the read operation ``media.download`` (no write set holds a read)
-        Capability.MESSAGE_SEND_MEDIA: frozenset({"messages.SendMediaRequest"}),
-        # A47 (H5): a file the account keeps for later sends, uploaded to itself
-        Capability.MEDIA_UPLOAD: frozenset({"messages.UploadMediaRequest"}),
-    }
-)
-_BAN = frozenset({"channels.EditBannedRequest"})
-_EDIT_INVITE = frozenset({"messages.EditExportedChatInviteRequest"})
-_JOIN_REQUEST = frozenset({"messages.HideChatJoinRequestRequest"})
-_TOPIC_EDIT = frozenset({"messages.EditForumTopicRequest"})
-_ADMIN_RIGHTS = frozenset({"channels.EditAdminRequest", "messages.EditChatAdminRequest"})
-ADMIN_RPCS: Mapping[Capability, frozenset[str]] = MappingProxyType(
-    {
-        Capability.MEMBER_ADD: frozenset(
-            {"messages.AddChatUserRequest", "channels.InviteToChannelRequest"}
-        ),
-        Capability.MEMBER_REMOVE: frozenset({"messages.DeleteChatUserRequest", *_BAN}),
-        Capability.MEMBER_BAN: frozenset({"messages.DeleteChatUserRequest", *_BAN}),  # basic: kick
-        Capability.MEMBER_UNBAN: _BAN,
-        Capability.MEMBER_RESTRICT: _BAN,
-        Capability.ADMIN_PROMOTE: _ADMIN_RIGHTS,
-        Capability.ADMIN_DEMOTE: _ADMIN_RIGHTS,
-        Capability.INVITE_CREATE: frozenset({"messages.ExportChatInviteRequest"}),
-        Capability.INVITE_EDIT: _EDIT_INVITE,
-        Capability.INVITE_REVOKE: _EDIT_INVITE,
-        Capability.GROUP_INVITE_RESET: frozenset({"messages.ExportChatInviteRequest"}),  # G6
-        Capability.MEMBER_TAG: frozenset({"messages.EditChatParticipantRankRequest"}),  # A46
-        Capability.REACTION_REMOVE: frozenset({"messages.DeleteParticipantReactionRequest"}),
-        Capability.REACTION_CLEAR: frozenset({"messages.DeleteParticipantReactionsRequest"}),
-        Capability.JOIN_REQUEST_APPROVE: _JOIN_REQUEST,
-        Capability.JOIN_REQUEST_REJECT: _JOIN_REQUEST,
-        Capability.CHAT_SET_TITLE: frozenset(
-            {"messages.EditChatTitleRequest", "channels.EditTitleRequest"}
-        ),
-        Capability.CHAT_SET_DESCRIPTION: frozenset({"messages.EditChatAboutRequest"}),
-        Capability.CHAT_SET_PHOTO: frozenset(
-            # G8: the photo goes up in upload.saveFilePart parts first, then is set
-            {
-                "messages.EditChatPhotoRequest",
-                "channels.EditPhotoRequest",
-            }
-        ),
-        Capability.CHAT_SET_PERMISSIONS: frozenset({"messages.EditChatDefaultBannedRightsRequest"}),
-        Capability.TOPIC_CREATE: frozenset({"messages.CreateForumTopicRequest"}),
-        Capability.TOPIC_EDIT: _TOPIC_EDIT,
-        Capability.TOPIC_CLOSE: _TOPIC_EDIT,
-        Capability.TOPIC_REOPEN: _TOPIC_EDIT,
-        Capability.GROUP_CREATE: frozenset(
-            {"channels.CreateChannelRequest", "messages.CreateChatRequest"}
-        ),
-        Capability.GROUP_DELETE: frozenset(
-            {"channels.DeleteChannelRequest", "messages.DeleteChatRequest"}
-        ),
-        Capability.GROUP_MIGRATE: frozenset({"messages.MigrateChatRequest"}),
-    }
-)
-
-
-def capability_operation(capability: Capability) -> str:
-    """The recorder operation for one capability's RPCs (``cap.<capability id>``)."""
-    return f"cap.{capability.value}"
-
-
-for _rpcs in (READ_RPCS, WRITE_RPCS, ADMIN_RPCS):
-    for _cap, _names in _rpcs.items():
-        OPERATIONS[capability_operation(_cap)] = _names
-REVIEWED_REQUESTS: frozenset[str] = frozenset().union(*OPERATIONS.values())
-# comms v0.3 B14: the session's one self-administration RPC (not a capability).
-SESSION_RPCS: frozenset[str] = OPERATIONS["admin.revoke"]
-
-# D39-PRE E10a: what Telethon 1.45.0 sends on its own, outside ``_call_reviewed``. ``connect``
-# sends ``help.GetConfig`` (wrapped in ``InvokeWithLayer``) and, whenever its saved update
-# state is empty, ``users.GetUsers`` (``get_me``) then ``updates.GetState`` and
-# ``updates.GetDifference`` (``_on_login``), whether or not updates are received. With
-# ``receive_updates`` the update loop adds ``updates.GetDifference`` and
-# ``updates.GetChannelDifference`` on a gap. All are reads of the account's own state; none
-# changes anything at Telegram. Reviewed in docs/verification/telegram-rpc-review.md and pinned
-# against Telethon's source by tests/telegram/test_update_rpcs.py.
-UPDATE_RPCS: frozenset[str] = frozenset(
-    {
-        "help.GetConfigRequest",
-        "users.GetUsersRequest",
-        "updates.GetStateRequest",
-        "updates.GetDifferenceRequest",
-        "updates.GetChannelDifferenceRequest",
-    }
-)
-
-
-def qualified(request: Any) -> str:
-    """``<module>.<Class>`` of a TL request, looking through ``Invoke*`` wrappers."""
-    while type(request).__name__.startswith("InvokeWith") and hasattr(request, "query"):
-        request = request.query
-    return f"{type(request).__module__.rsplit('.', 1)[-1]}.{type(request).__name__}"
 
 
 @dataclass
@@ -325,118 +184,8 @@ class _GatewayClient(TelegramClient):  # type: ignore[misc]
         return result
 
 
-_REVOKED = (
-    errors.AuthKeyUnregisteredError,
-    errors.SessionRevokedError,
-    errors.SessionExpiredError,
-    errors.AuthKeyDuplicatedError,
-)
-# comms v0.3 B15 (design §B.6): a deactivated or banned account is not a revoked session.
-_DEACTIVATED = (errors.UserDeactivatedError, errors.UserDeactivatedBanError)
-_NOT_ACCESSIBLE = (
-    errors.ChannelPrivateError,
-    errors.ChatAdminRequiredError,
-    errors.ChannelInvalidError,
-    errors.PeerIdInvalidError,
-)
-_UNAVAILABLE = (
-    errors.ServerError,  # includes AuthRestartError, TimedOutError, RpcCallFailError
-    errors.TimedOutError,
-    errors.InterdcCallErrorError,
-    errors.RpcCallFailError,
-    errors.InvalidDCError,  # a migrate we did not handle explicitly
-    errors.AuthKeyNotFound,  # the server's -404: transient, never a durable state (B15)
-    ConnectionError,
-    OSError,
-    EOFError,  # asyncio.IncompleteReadError: the link dropped mid-read
-)
 _SESSION_NAME = "primary"
 SESSION_FILE = f"{_SESSION_NAME}.session"  # the logged-in session, as comms doctor finds it
-# Documented refusals of messages.sendMessage: nothing was posted, and a resend cannot help.
-_SEND_REFUSED = (
-    errors.ChatWriteForbiddenError,
-    errors.UserBannedInChannelError,
-    errors.PeerIdInvalidError,
-    errors.ChannelPrivateError,
-    errors.InputUserDeactivatedError,
-    errors.UserIsBlockedError,
-    errors.MessageEmptyError,
-    errors.MessageTooLongError,
-)
-
-
-# A47 (Gf15, Gf17): a media send's own final refusals, each with its service code
-_MEDIA_REFUSED: Mapping[type[BaseException], str] = MappingProxyType(
-    {
-        errors.FileReferenceExpiredError: "NOT_FOUND",  # an uploaded file: upload it again
-        errors.FileReferenceInvalidError: "NOT_FOUND",
-        errors.ChatSendMediaForbiddenError: "NOT_AUTHORIZED",
-        errors.PhotoInvalidDimensionsError: "INVALID_ARGUMENT",
-        errors.PhotoInvalidError: "INVALID_ARGUMENT",
-        errors.PhotoExtInvalidError: "INVALID_ARGUMENT",
-        errors.PhotoSaveFileInvalidError: "INVALID_ARGUMENT",
-        errors.ImageProcessFailedError: "INVALID_ARGUMENT",
-        errors.MediaEmptyError: "INVALID_ARGUMENT",
-        errors.MediaInvalidError: "INVALID_ARGUMENT",
-        errors.MediaCaptionTooLongError: "INVALID_ARGUMENT",
-        errors.FilePartsInvalidError: "INVALID_ARGUMENT",
-        errors.FilePartMissingError: "INVALID_ARGUMENT",
-    }
-)
-
-_ALL_ADMIN_RIGHTS = frozenset(
-    name for name in inspect.signature(types.ChatAdminRights.__init__).parameters if name != "self"
-)
-
-
-def _flags(tl: Any) -> frozenset[str]:
-    """The true boolean flags of a rights object (``ChatAdminRights``/``ChatBannedRights``)."""
-    if tl is None:
-        return frozenset()
-    return frozenset(k for k, v in tl.to_dict().items() if v is True)
-
-
-def _channel_rights(result: Any, channel_id: int, chats: list[Any]) -> SelfRights:
-    channel = next((c for c in chats if getattr(c, "id", None) == channel_id), None)
-    if not isinstance(channel, types.Channel):
-        raise GatewayError("NOT_ACCESSIBLE")
-    kind: Any = "megagroup" if channel.megagroup else "broadcast"
-    forum = bool(channel.forum)
-    defaults = _flags(channel.default_banned_rights)
-    part = result.participant
-    if isinstance(part, types.ChannelParticipantCreator):
-        return SelfRights(kind, "creator", _ALL_ADMIN_RIGHTS, frozenset(), forum)
-    if isinstance(part, types.ChannelParticipantAdmin):
-        return SelfRights(kind, "admin", _flags(part.admin_rights), frozenset(), forum)
-    if isinstance(part, types.ChannelParticipantBanned):
-        own = _flags(part.banned_rights)
-        status: Any = "banned" if "view_messages" in own else "restricted"
-        return SelfRights(kind, status, frozenset(), own | defaults, forum)
-    if isinstance(part, types.ChannelParticipantLeft):
-        return SelfRights(kind, "left", frozenset(), frozenset(), forum)
-    return SelfRights(kind, "member", frozenset(), defaults, forum)
-
-
-def _chat_rights(result: Any, chat_id: int) -> SelfRights:
-    chat = next((c for c in result.chats if getattr(c, "id", None) == chat_id), None)
-    if isinstance(chat, types.ChatForbidden):
-        return SelfRights("chat", "banned")
-    if not isinstance(chat, types.Chat):
-        raise GatewayError("NOT_ACCESSIBLE")
-    if chat.left or chat.deactivated:
-        return SelfRights("chat", "left")
-    if chat.creator:
-        return SelfRights("chat", "creator", _ALL_ADMIN_RIGHTS)
-    if chat.admin_rights is not None:
-        return SelfRights("chat", "admin", _flags(chat.admin_rights))
-    return SelfRights("chat", "member", frozenset(), _flags(chat.default_banned_rights))
-
-
-class _OneUpdate:
-    """One raw update in the shape ``neutral_updates`` reads (an ``Updates`` container)."""
-
-    def __init__(self, update: Any) -> None:
-        self.updates = (update,)
 
 
 class UpdateStreamTaken(Exception):
@@ -446,487 +195,11 @@ class UpdateStreamTaken(Exception):
         super().__init__("the update stream already has a consumer")
 
 
-def _marked(peer: Any) -> str | None:
-    try:
-        return str(utils.get_peer_id(peer))
-    except (TypeError, ValueError):
-        return None
-
-
-def neutral_updates(raw: Any) -> list[NeutralUpdate]:
-    """The updates a consumer acts on (C21): ``updateMessageID`` and new messages, in order.
-    Everything else (typing, read receipts, a send's own short result) is not an event."""
-    found = []
-    for update in getattr(raw, "updates", None) or ():
-        if isinstance(update, types.UpdateMessageID):
-            found.append(
-                NeutralUpdate("message_id", message_id=update.id, random_id=update.random_id)
-            )
-        elif isinstance(update, types.UpdateNewMessage | types.UpdateNewChannelMessage):
-            message = update.message
-            if not isinstance(message, types.Message) or message.peer_id is None:
-                continue
-            sender = getattr(message, "from_id", None)
-            payload = {
-                "text": message.message,
-                "sender_id": _marked(sender) if sender is not None else None,
-                "sent_at": _iso(message.date),
-            }
-            found.append(
-                NeutralUpdate("message", _marked(message.peer_id), message.id, None, payload)
-            )
-    return found
-
-
-class _PeerMissing(Exception):
-    def __init__(self, code: str) -> None:
-        self.code = code
-
-
-# Named MTProto refusals of administrative RPCs (C18/C19): (outcome, code). "SUCCEEDED" is a
-# set-state call whose exact state already holds.
-_AdminOutcome = Literal["SUCCEEDED", "FAILED"]
-_ADMIN_OUTCOMES: dict[type[BaseException], tuple[_AdminOutcome, str | None]] = {
-    errors.ChatNotModifiedError: ("SUCCEEDED", None),
-    # R-TG4: a chat photo Telegram refused (live: PHOTO_CROP_SIZE_SMALL); nothing changed
-    errors.PhotoCropSizeSmallError: ("FAILED", "INVALID_ARGUMENT"),
-    errors.PhotoInvalidDimensionsError: ("FAILED", "INVALID_ARGUMENT"),
-    errors.PhotoExtInvalidError: ("FAILED", "INVALID_ARGUMENT"),
-    errors.PhotoInvalidError: ("FAILED", "INVALID_ARGUMENT"),
-    errors.ImageProcessFailedError: ("FAILED", "INVALID_ARGUMENT"),
-    errors.UserAlreadyParticipantError: ("SUCCEEDED", None),
-    errors.ChatAdminRequiredError: ("FAILED", "NOT_AUTHORIZED"),
-    errors.RightForbiddenError: ("FAILED", "NOT_AUTHORIZED"),
-    errors.UserAdminInvalidError: ("FAILED", "NOT_AUTHORIZED"),
-    errors.ChatWriteForbiddenError: ("FAILED", "NOT_AUTHORIZED"),
-    errors.AdminsTooMuchError: ("FAILED", "NOT_AUTHORIZED"),
-    errors.UserKickedError: ("FAILED", "NOT_AUTHORIZED"),
-    errors.UserNotParticipantError: ("FAILED", "TARGET_NOT_FOUND"),
-    errors.UserIdInvalidError: ("FAILED", "TARGET_NOT_FOUND"),
-    errors.ParticipantIdInvalidError: ("FAILED", "TARGET_NOT_FOUND"),
-    errors.HideRequesterMissingError: ("FAILED", "TARGET_NOT_FOUND"),
-    errors.UserPrivacyRestrictedError: ("FAILED", "INVITE_REQUIRED"),
-    errors.UserNotMutualContactError: ("FAILED", "INVITE_REQUIRED"),
-    errors.UserChannelsTooMuchError: ("FAILED", "INVITE_REQUIRED"),
-    errors.UsersTooMuchError: ("FAILED", "UNAVAILABLE"),
-    errors.ChatAboutNotModifiedError: ("SUCCEEDED", None),
-    errors.InviteHashExpiredError: ("FAILED", "TARGET_NOT_FOUND"),
-    errors.TopicDeletedError: ("FAILED", "TARGET_NOT_FOUND"),
-}
-# Refusals Telethon has no class for, by their exact RPC message.
-_ALREADY_SET_MESSAGES = frozenset({"TOPIC_NOT_MODIFIED"})
-# P §26 permission names → the MTProto ChatBannedRights flags they lift (restrict is exact:
-# a permission not named is allowed).
-_BANNED_FOR_PERMISSION: Mapping[str, tuple[str, ...]] = MappingProxyType(
-    {
-        "can_send_messages": ("send_messages", "send_plain"),
-        "can_send_audios": ("send_audios",),
-        "can_send_documents": ("send_docs",),
-        "can_send_photos": ("send_photos",),
-        "can_send_videos": ("send_videos",),
-        "can_send_video_notes": ("send_roundvideos",),
-        "can_send_voice_notes": ("send_voices",),
-        "can_send_polls": ("send_polls",),
-        "can_send_other_messages": ("send_stickers", "send_gifs", "send_games", "send_inline"),
-        "can_add_web_page_previews": ("embed_links",),
-        "can_change_info": ("change_info",),
-        "can_invite_users": ("invite_users",),
-        "can_pin_messages": ("pin_messages",),
-        "can_manage_topics": ("manage_topics",),
-    }
-)
-
-
-def _until(spec: Mapping[str, Any]) -> datetime | None:
-    until = spec.get("until_date")
-    return datetime.fromtimestamp(until, UTC) if until else None
-
-
-def _add(session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]) -> Any:
-    if peer_type == "channel":
-        channel = session._admin_channel(peer_id)
-        return functions.channels.InviteToChannelRequest(
-            channel, [session._admin_user(spec["user_id"])]
-        )
-    return functions.messages.AddChatUserRequest(
-        peer_id, session._admin_user(spec["user_id"]), fwd_limit=0
-    )
-
-
-def _ban(session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]) -> Any:
-    if peer_type == "channel":
-        channel = session._admin_channel(peer_id)
-        user = session._admin_user(spec["user_id"])
-        rights = types.ChatBannedRights(until_date=_until(spec), view_messages=True)
-        return functions.channels.EditBannedRequest(channel, user, rights)
-    return functions.messages.DeleteChatUserRequest(peer_id, session._admin_user(spec["user_id"]))
-
-
-def _unban(session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]) -> Any:
-    if peer_type != "channel":
-        session._admin_user(spec["user_id"])
-        return ProviderResult(
-            "SUCCEEDED", None, detail={"no_op": True}
-        )  # basic groups: no ban list
-    channel = session._admin_channel(peer_id)
-    user = session._admin_user(spec["user_id"])
-    return functions.channels.EditBannedRequest(
-        channel, user, types.ChatBannedRights(until_date=None)
-    )
-
-
-def _restrict(
-    session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]
-) -> Any:
-    if peer_type != "channel":
-        return ProviderResult("FAILED", "UNAVAILABLE")  # basic groups have no per-member rights
-    channel = session._admin_channel(peer_id)
-    user = session._admin_user(spec["user_id"])
-    return functions.channels.EditBannedRequest(
-        channel, user, _banned(spec["permissions"], _until(spec))
-    )
-
-
-def _admin_rights(
-    session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]
-) -> Any:
-    granted = {MTPROTO_RIGHT[r]: v for r, v in spec["rights"].items()}
-    if peer_type == "channel":
-        channel = session._admin_channel(peer_id)
-        user = session._admin_user(spec["user_id"])
-        return functions.channels.EditAdminRequest(
-            channel, user, types.ChatAdminRights(**granted), ""
-        )
-    user = session._admin_user(spec["user_id"])
-    if not any(granted.values()):
-        return functions.messages.EditChatAdminRequest(peer_id, user, False)
-    if spec["rights"] != PROFILES["full_admin"]:
-        return ProviderResult("FAILED", "RIGHTS_NOT_EXPRESSIBLE")  # basic admins are all-or-nothing
-    return functions.messages.EditChatAdminRequest(peer_id, user, True)
-
-
-def _banned(permissions: Mapping[str, bool], until: datetime | None = None) -> Any:
-    flags = {
-        flag: True
-        for permission, allowed in permissions.items()
-        if not allowed
-        for flag in _BANNED_FOR_PERMISSION[permission]
-    }
-    return types.ChatBannedRights(until_date=until, **flags)
-
-
-def _title(session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]) -> Any:
-    if peer_type == "channel":
-        return functions.channels.EditTitleRequest(session._admin_channel(peer_id), spec["title"])
-    return functions.messages.EditChatTitleRequest(peer_id, spec["title"])
-
-
-def _about(session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]) -> Any:
-    return functions.messages.EditChatAboutRequest(
-        session._admin_peer(peer_type, peer_id), spec["description"]
-    )
-
-
-def _default_rights(
-    session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]
-) -> Any:
-    return functions.messages.EditChatDefaultBannedRightsRequest(
-        session._admin_peer(peer_type, peer_id), _banned(spec["permissions"])
-    )
-
-
-def _invite_args(spec: Mapping[str, Any]) -> dict[str, Any]:
-    expire = spec.get("expire_date")
-    return {
-        "request_needed": spec.get("creates_join_request"),
-        "expire_date": datetime.fromtimestamp(expire, UTC) if expire else None,
-        "usage_limit": spec.get("member_limit"),
-        "title": spec.get("name"),
-    }
-
-
-def _invite_create(
-    session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]
-) -> Any:
-    peer = session._admin_peer(peer_type, peer_id)
-    return functions.messages.ExportChatInviteRequest(peer, **_invite_args(spec))
-
-
-def _invite_reset(
-    session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]
-) -> Any:
-    """A new primary link that revokes the old (G6), as the Bot API's exportChatInviteLink."""
-    peer = session._admin_peer(peer_type, peer_id)
-    return functions.messages.ExportChatInviteRequest(peer, legacy_revoke_permanent=True)
-
-
-def _member_peer(session: TelethonSession, user_id: int) -> Any:
-    try:
-        return session.input_peer("user", user_id)
-    except GatewayError:
-        raise _PeerMissing("TARGET_NOT_FOUND") from None
-
-
-def _member_tag(
-    session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]
-) -> Any:
-    """A regular member's tag (A46); an empty tag clears it."""
-    return functions.messages.EditChatParticipantRankRequest(
-        peer=session._admin_peer(peer_type, peer_id),
-        participant=_member_peer(session, spec["user_id"]),
-        rank=spec["tag"],
-    )
-
-
-def _reaction_remove(
-    session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]
-) -> Any:
-    return functions.messages.DeleteParticipantReactionRequest(
-        peer=session._admin_peer(peer_type, peer_id),
-        msg_id=spec["message_id"],
-        participant=_member_peer(session, spec["user_id"]),
-    )
-
-
-def _reactions_clear(
-    session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]
-) -> Any:
-    return functions.messages.DeleteParticipantReactionsRequest(
-        peer=session._admin_peer(peer_type, peer_id),
-        participant=_member_peer(session, spec["user_id"]),
-    )
-
-
-def _chat_photo(
-    session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]
-) -> Any:
-    photo = types.InputChatUploadedPhoto(file=spec["uploaded"])
-    if peer_type == "channel":
-        return functions.channels.EditPhotoRequest(session._admin_channel(peer_id), photo)
-    return functions.messages.EditChatPhotoRequest(peer_id, photo)
-
-
-def _invite_edit(
-    session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]
-) -> Any:
-    peer = session._admin_peer(peer_type, peer_id)
-    return functions.messages.EditExportedChatInviteRequest(
-        peer, spec["invite_link"], **_invite_args(spec)
-    )
-
-
-def _invite_revoke(
-    session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]
-) -> Any:
-    peer = session._admin_peer(peer_type, peer_id)
-    return functions.messages.EditExportedChatInviteRequest(peer, spec["invite_link"], revoked=True)
-
-
-def _join(approved: bool) -> Callable[..., Any]:
-    def build(
-        session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]
-    ) -> Any:
-        peer = session._admin_peer(peer_type, peer_id)
-        user = session._admin_user(spec["user_id"])
-        return functions.messages.HideChatJoinRequestRequest(peer, user, approved=approved)
-
-    return build
-
-
-def _emoji_id(spec: Mapping[str, Any]) -> int | None:
-    emoji = spec.get("icon_custom_emoji_id")
-    return int(emoji) if emoji else None
-
-
-def _topic_create(
-    session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]
-) -> Any:
-    return functions.messages.CreateForumTopicRequest(
-        session._admin_peer(peer_type, peer_id),
-        spec["name"],
-        icon_color=spec.get("icon_color"),
-        icon_emoji_id=_emoji_id(spec),
-    )
-
-
-def _topic_state(closed: bool | None) -> Callable[..., Any]:
-    def build(
-        session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]
-    ) -> Any:
-        return functions.messages.EditForumTopicRequest(
-            session._admin_peer(peer_type, peer_id),
-            spec["message_thread_id"],
-            title=spec.get("name"),
-            icon_emoji_id=_emoji_id(spec),
-            closed=closed,
-        )
-
-    return build
-
-
-def _group_create(
-    session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]
-) -> Any:
-    broadcast = spec["kind"] == "broadcast"
-    return functions.channels.CreateChannelRequest(
-        spec["title"],
-        spec.get("about", ""),
-        broadcast=True if broadcast else None,
-        megagroup=None if broadcast else True,
-        forum=True if spec.get("forum") else None,
-    )
-
-
-def _group_delete(
-    session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]
-) -> Any:
-    if peer_type == "channel":
-        return functions.channels.DeleteChannelRequest(session._admin_channel(peer_id))
-    return functions.messages.DeleteChatRequest(peer_id)
-
-
-def _group_migrate(
-    session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]
-) -> Any:
-    if peer_type != "chat":
-        return ProviderResult("FAILED", "UNAVAILABLE")  # already a supergroup or channel
-    return functions.messages.MigrateChatRequest(peer_id)
-
-
-def _message_edit(
-    session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]
-) -> Any:
-    peer = session._admin_peer(peer_type, peer_id)
-    return functions.messages.EditMessageRequest(peer, spec["message_id"], message=spec["text"])
-
-
-def _message_delete(
-    session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]
-) -> Any:
-    if peer_type == "channel":  # always for everyone in a supergroup or channel
-        channel = session._admin_channel(peer_id)
-        return functions.channels.DeleteMessagesRequest(channel, [spec["message_id"]])
-    return functions.messages.DeleteMessagesRequest([spec["message_id"]], revoke=spec["revoke"])
-
-
-def _message_pin(
-    session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]
-) -> Any:
-    peer = session._admin_peer(peer_type, peer_id)
-    return functions.messages.UpdatePinnedMessageRequest(
-        peer, spec["message_id"], unpin=True if not spec["pinned"] else None
-    )
-
-
-def _mark_read(
-    session: TelethonSession, peer_type: str, peer_id: int, spec: Mapping[str, Any]
-) -> Any:
-    """A47: ``messages.readHistory`` on a person's peer, up to one message."""
-    try:
-        peer = session.input_peer("user", peer_id)  # from the entity cache only
-    except GatewayError:
-        raise _PeerMissing("DESTINATION_NOT_FOUND") from None
-    return functions.messages.ReadHistoryRequest(peer, max_id=spec["message_id"])
-
-
-def _delete_scope(peer_type: str, spec: Mapping[str, Any]) -> str:
-    """The scope a delete actually had (P §72): a basic-group delete without revoke is local."""
-    return "everyone" if peer_type == "channel" or spec.get("revoke") else "local"
-
-
-def _invite_link(result: Any) -> str | None:
-    link = getattr(result, "link", None) if isinstance(result, types.ChatInviteExported) else None
-    return link if isinstance(link, str) and link else None
-
-
-def _topic_id(result: Any) -> str | None:
-    for update in getattr(result, "updates", None) or ():
-        message = getattr(update, "message", None)
-        if message is not None and isinstance(
-            getattr(message, "action", None), types.MessageActionTopicCreate
-        ):
-            return str(message.id)
-    return None
-
-
-def _new_channel(result: Any) -> str | None:
-    channels = [c for c in getattr(result, "chats", None) or () if isinstance(c, types.Channel)]
-    return str(utils.get_peer_id(channels[0])) if len(channels) == 1 else None
-
-
-_CREATED_REF: Mapping[Capability, Callable[[Any], str | None]] = MappingProxyType(
-    {
-        Capability.INVITE_CREATE: _invite_link,
-        Capability.GROUP_INVITE_RESET: _invite_link,
-        Capability.TOPIC_CREATE: _topic_id,
-        Capability.GROUP_CREATE: _new_channel,
-        Capability.GROUP_MIGRATE: _new_channel,
-    }
-)
-
-_ADMIN_BUILDERS: Mapping[Capability, Callable[..., Any]] = MappingProxyType(
-    {
-        Capability.CHAT_SET_TITLE: _title,
-        Capability.CHAT_SET_DESCRIPTION: _about,
-        Capability.CHAT_SET_PERMISSIONS: _default_rights,
-        Capability.CHAT_SET_PHOTO: _chat_photo,  # G8
-        Capability.INVITE_CREATE: _invite_create,
-        Capability.INVITE_EDIT: _invite_edit,
-        Capability.INVITE_REVOKE: _invite_revoke,
-        Capability.GROUP_INVITE_RESET: _invite_reset,
-        Capability.MEMBER_TAG: _member_tag,  # A46
-        Capability.REACTION_REMOVE: _reaction_remove,
-        Capability.REACTION_CLEAR: _reactions_clear,
-        Capability.JOIN_REQUEST_APPROVE: _join(True),
-        Capability.JOIN_REQUEST_REJECT: _join(False),
-        Capability.TOPIC_CREATE: _topic_create,
-        Capability.TOPIC_EDIT: _topic_state(None),
-        Capability.TOPIC_CLOSE: _topic_state(True),
-        Capability.TOPIC_REOPEN: _topic_state(False),
-        Capability.GROUP_CREATE: _group_create,
-        Capability.GROUP_DELETE: _group_delete,
-        Capability.GROUP_MIGRATE: _group_migrate,
-        Capability.MEMBER_ADD: _add,
-        Capability.MEMBER_BAN: _ban,
-        Capability.MEMBER_UNBAN: _unban,
-        Capability.MEMBER_RESTRICT: _restrict,
-        Capability.ADMIN_PROMOTE: _admin_rights,
-        Capability.ADMIN_DEMOTE: _admin_rights,
-        Capability.MESSAGE_EDIT: _message_edit,
-        Capability.MESSAGE_DELETE: _message_delete,
-        Capability.MESSAGE_PIN: _message_pin,
-        Capability.MESSAGE_MARK_READ: _mark_read,
-    }
-)
-
-
-_ROLE: Mapping[type, str] = MappingProxyType(
-    {
-        types.ChannelParticipantCreator: "creator",
-        types.ChannelParticipantAdmin: "admin",
-        types.ChannelParticipantBanned: "restricted",
-        types.ChatParticipantCreator: "creator",
-        types.ChatParticipantAdmin: "admin",
-    }
-)
-
-
+UPLOAD_S = 85.0  # every part of one upload together: under the caller's 90 s and the thread's 120 s
 PHOTO_PART = 512 * 1024  # upload.saveFilePart's part size (G8)
 BIG_FILE_BYTES = 10 * 1024 * 1024  # above it, saveBigFilePart and inputFileBig (A47 Gf6)
 DOWNLOAD_SLICE = 512 * 1024  # A47: upload.getFile's slice; 1 MiB is divisible by it (Gf9)
 MAX_ADMINS = 200  # a channel's administrators (Telegram caps them at 50; one page holds all)
-
-
-def _standing(part: Any) -> tuple[str | None, str]:
-    """A participant's ``(role, status)`` (G6)."""
-    if isinstance(part, types.ChannelParticipantLeft):
-        return None, "left"
-    if isinstance(part, types.ChannelParticipantBanned):
-        rights = getattr(part, "banned_rights", None)
-        if rights is not None and rights.view_messages:
-            return None, "banned"
-        return "member", "restricted"
-    return _ROLE.get(type(part), "member"), "member"
 
 
 def _sent_message_id(result: Any, random_id: int) -> int | None:
@@ -936,33 +209,6 @@ def _sent_message_id(result: Any, random_id: int) -> int | None:
         if isinstance(update, types.UpdateMessageID) and update.random_id == random_id:
             return int(update.id)
     return None
-
-
-def translate(exc: BaseException) -> GatewayError:
-    """Two layers, most specific first (design §6.3). Cancellation is never passed here."""
-    if isinstance(exc, GatewayError):
-        return exc
-    if isinstance(exc, DeadlineExceeded | TimeoutError):
-        return GatewayError("DEADLINE_EXCEEDED")
-    if isinstance(exc, WorkBudgetExceeded):
-        return GatewayError("WORK_BUDGET_EXCEEDED")
-    if isinstance(exc, PermissionError):
-        return GatewayError("INTERNAL_ERROR")  # an unreviewed request was attempted
-    if isinstance(exc, errors.FloodError):
-        return GatewayError("FLOOD_WAIT", retry_after=int(getattr(exc, "seconds", 0)) or None)
-    if isinstance(exc, _REVOKED):
-        return GatewayError("SESSION_REVOKED")
-    if isinstance(exc, _DEACTIVATED):
-        return GatewayError("ACCOUNT_UNAVAILABLE")
-    if isinstance(exc, errors.UnauthorizedError):
-        return GatewayError("AUTH_REQUIRED")
-    if isinstance(exc, _NOT_ACCESSIBLE):
-        return GatewayError("NOT_ACCESSIBLE")
-    if isinstance(exc, errors.MsgIdInvalidError):
-        return GatewayError("MESSAGE_NOT_FOUND")
-    if isinstance(exc, _UNAVAILABLE):
-        return GatewayError("TELEGRAM_UNAVAILABLE")
-    return GatewayError("INTERNAL_ERROR")
 
 
 @dataclass(frozen=True)
@@ -1098,6 +344,13 @@ class TelethonSession:
             return False
         return True
 
+    def link_up(self) -> bool:
+        """Whether the link is really there. Telethon drops it on its own when a ping goes
+        unanswered (``auto_reconnect`` is off), and nothing here has raised yet to say so."""
+        if self.connected and self._client is not None and not self._client.is_connected():
+            self.connected = False
+        return self.connected
+
     def readiness(self) -> str | None:
         """None when MCP reads may run; otherwise the §27.1 code to refuse with."""
         if self.account_unavailable:
@@ -1106,7 +359,7 @@ class TelethonSession:
             return "SESSION_REVOKED"
         if self.logged_out:
             return "AUTH_REQUIRED"
-        if not self.connected:
+        if not self.link_up():
             return "TELEGRAM_UNAVAILABLE"
         if not self.authorized:
             return "AUTH_REQUIRED"
@@ -1147,11 +400,11 @@ class TelethonSession:
             refused = self.readiness()
             if refused is not None:
                 raise GatewayError(refused)
-        elif not self.connected and operation != "admin.status":
+        elif operation != "admin.status" and not self.link_up():
             if not await self.reconnect(max(0.1, deadline.remaining())):
-                raise GatewayError("TELEGRAM_UNAVAILABLE")
+                raise GatewayError("TELEGRAM_UNAVAILABLE", unsent=True)
         if self._client is None:
-            raise GatewayError("AUTH_REQUIRED")
+            raise GatewayError("AUTH_REQUIRED", unsent=True)
         try:
             async with self._scheduler.slot(client_ref):
                 async with asyncio.timeout(deadline.remaining()):
@@ -1172,6 +425,7 @@ class TelethonSession:
             raise
         except BaseException as exc:  # noqa: BLE001 -- mapped to a frozen code
             gateway = translate(exc)
+            gateway.unsent = gateway.unsent or _never_sent(exc)
             if isinstance(exc, OSError | EOFError):
                 self.connected = False  # auto_reconnect is off: the keeper reconnects explicitly
             if operation != "admin.status":
@@ -1289,20 +543,25 @@ class TelethonSession:
         )
 
     async def send_text_once(
-        self, peer: Any, text: str, random_id: int, *, timeout: float, reply_to: int | None = None
-    ) -> SendAttempt:
+        self, peer: Any, text: str, random_id: int, *, timeout: float,
+        reply_to: int | None = None, options: Mapping[str, Any] | None = None,
+    ) -> SendAttempt:  # fmt: skip
         """One ``messages.sendMessage`` carrying ``random_id`` (A20), classified; never retried."""
-        replied = types.InputReplyToMessage(reply_to_msg_id=reply_to) if reply_to else None
+        dress = options or {}
         request = functions.messages.SendMessageRequest(
-            peer, text, random_id=random_id, reply_to=replied
-        )
+            peer, text, random_id=random_id, reply_to=_replied(reply_to, dress.get("topic")),
+            entities=_entities(dress), silent=dress.get("silent"),
+            no_webpage=dress.get("no_webpage"),
+        )  # fmt: skip
         return await self._keyed_send(Capability.MESSAGE_SEND, request, random_id, timeout)
 
     async def upload_parts(self, data: bytes, *, name: str, timeout: float) -> Any | None:
         """The one part upload (A47 Gf6; G8): 512 KiB parts, ``upload.saveFilePart`` and
         ``inputFile`` up to 10 MB, ``upload.saveBigFilePart`` and ``inputFileBig`` above (no
         MD5 then). None when a part fails: nothing was sent that names the file. ``name``
-        carries the type's extension: Telegram types an uploaded photo by it (R-TG3)."""
+        carries the type's extension: Telegram types an uploaded photo by it (R-TG3).
+        ``timeout`` bounds one part; ``UPLOAD_S`` bounds them all."""
+        whole = Deadline(UPLOAD_S)
         file_id = secrets.randbits(63)
         parts = [data[i : i + PHOTO_PART] for i in range(0, len(data), PHOTO_PART)]
         big = len(data) > BIG_FILE_BYTES
@@ -1313,11 +572,12 @@ class TelethonSession:
                 else functions.upload.SaveFilePartRequest(file_id, index, part)
             )
             try:
+                left = min(timeout, whole.remaining())
                 await self._call_reviewed(
                     request, operation="file.upload", client_ref="comms",
-                    deadline=Deadline(max(0.001, timeout)), budget=WorkBudget(max_rpcs=1),
+                    deadline=Deadline(max(0.001, left)), budget=WorkBudget(max_rpcs=1),
                 )  # fmt: skip
-            except GatewayError:
+            except (GatewayError, DeadlineExceeded):
                 return None
         if big:
             return types.InputFileBig(file_id, len(parts), name)
@@ -1415,10 +675,10 @@ class TelethonSession:
                 passthrough=tuple(_MEDIA_REFUSED),
             )  # fmt: skip
         except tuple(_MEDIA_REFUSED) as exc:  # Telegram refused it: nothing was created
-            return ProviderResult(
-                "FAILED", next(c for kind, c in _MEDIA_REFUSED.items() if isinstance(exc, kind))
-            )
+            return ProviderResult("FAILED", _named(_MEDIA_REFUSED, exc))
         except GatewayError as exc:
+            if exc.unsent:
+                return ProviderResult("FAILED", "PROVIDER_UNAVAILABLE")
             if exc.code == "FLOOD_WAIT" and exc.retry_after:
                 return ProviderResult(
                     "FAILED", "RATE_LIMITED", detail={"retry_after": exc.retry_after}
@@ -1436,10 +696,15 @@ class TelethonSession:
         return ProviderResult("SUCCEEDED", None, provider_ref=ref)
 
     async def send_media_once(
-        self, peer: Any, media: Any, caption: str, random_id: int, *, timeout: float
-    ) -> SendAttempt:
+        self, peer: Any, media: Any, caption: str, random_id: int, *, timeout: float,
+        options: Mapping[str, Any] | None = None,
+    ) -> SendAttempt:  # fmt: skip
         """One ``messages.sendMedia`` carrying ``random_id`` (A47; A20), classified as a send."""
-        request = functions.messages.SendMediaRequest(peer, media, caption, random_id=random_id)
+        dress = options or {}
+        request = functions.messages.SendMediaRequest(
+            peer, media, caption, random_id=random_id, reply_to=_replied(None, dress.get("topic")),
+            entities=_entities(dress), silent=dress.get("silent"),
+        )  # fmt: skip
         return await self._keyed_send(
             Capability.MESSAGE_SEND_MEDIA, request, random_id, timeout, _MEDIA_REFUSED
         )
@@ -1470,16 +735,23 @@ class TelethonSession:
                 capability,
                 request,
                 timeout=timeout,
-                passthrough=(errors.RandomIdDuplicateError, *_SEND_REFUSED, *refusals),
-            )
+                passthrough=(
+                    errors.RandomIdDuplicateError, *_SEND_REFUSED, *refusals, errors.BadRequestError,
+                    errors.ForbiddenError,
+                ),
+            )  # fmt: skip
         except tuple(refusals) as exc:  # a named refusal: final, never reissued
-            code = next(c for kind, c in refusals.items() if isinstance(exc, kind))
-            raise SendRefused(code) from None
+            raise SendRefused(_named(refusals, exc)) from None
         except errors.RandomIdDuplicateError:
             return SendAttempt("duplicate")
-        except _SEND_REFUSED:
-            return SendAttempt("refused")
+        except tuple(_SEND_REFUSED) as exc:
+            return SendAttempt("refused", code=_named(_SEND_REFUSED, exc))
+        except (errors.BadRequestError, errors.ForbiddenError) as exc:
+            named = _SEND_REFUSED_MESSAGES.get(str(exc.message))
+            return SendAttempt("refused", code=named) if named else SendAttempt("failed")
         except GatewayError as exc:
+            if exc.unsent:
+                return SendAttempt("unsent")
             if exc.code == "FLOOD_WAIT":
                 return SendAttempt("flood", retry_after=exc.retry_after)
             ambiguous = exc.code in ("TELEGRAM_UNAVAILABLE", "DEADLINE_EXCEEDED")
@@ -1565,6 +837,8 @@ class TelethonSession:
                 return ProviderResult("SUCCEEDED", None, detail={"already_set": True})
             return ProviderResult("OUTCOME_UNKNOWN", None)  # an unnamed refusal
         except GatewayError as exc:
+            if exc.unsent:
+                return ProviderResult("FAILED", "PROVIDER_UNAVAILABLE")
             if exc.code == "FLOOD_WAIT" and exc.retry_after:
                 return ProviderResult(
                     "FAILED", "RATE_LIMITED", detail={"retry_after": exc.retry_after}
@@ -1876,7 +1150,7 @@ class TelethonSession:
         self._pin_file_modes()
 
     async def is_authorized(self, deadline: Deadline) -> bool:
-        if not self.connected and not await self.reconnect(max(0.1, deadline.remaining())):
+        if not self.link_up() and not await self.reconnect(max(0.1, deadline.remaining())):
             raise GatewayError("TELEGRAM_UNAVAILABLE")
         self.authorized = await self._probe_authorized(deadline)
         return self.authorized
@@ -1983,16 +1257,7 @@ class TelethonSession:
 
     # -- entities --------------------------------------------------------------
 
-    @staticmethod
-    def identity_of(peer: Any) -> tuple[str, int]:
-        """Canonical ``(type, id)`` for a Telethon Peer/User/Chat/Channel."""
-        if isinstance(peer, types.PeerUser | types.User):
-            return "user", int(getattr(peer, "user_id", None) or peer.id)
-        if isinstance(peer, types.PeerChat | types.Chat | types.ChatForbidden):
-            return "chat", int(getattr(peer, "chat_id", None) or peer.id)
-        if isinstance(peer, types.PeerChannel | types.Channel | types.ChannelForbidden):
-            return "channel", int(getattr(peer, "channel_id", None) or peer.id)
-        raise GatewayError("NOT_ACCESSIBLE")
+    identity_of = staticmethod(identity_of)
 
     def input_peer(self, peer_type: str, peer_id: int) -> Any:
         """From the session's entity cache only. A miss is NOT_ACCESSIBLE, never a lookup."""
@@ -2259,250 +1524,3 @@ class TelethonSession:
             next_offset=next_offset,
             examined=len(result.messages),  # raw, before any filtering
         )
-
-
-@dataclass(frozen=True)
-class DialogView:
-    peer_type: str
-    peer_id: int
-    chat_type: str
-    display_name: str
-    username: str | None
-    unread_count: int
-    is_archived: bool
-    is_muted: bool
-    last_message_at: str | None
-    read_outbox_max_id: int
-    top_message_id: int
-    is_forum: bool = False
-
-    @property
-    def identity(self) -> str:
-        return f"{self.peer_type}:{self.peer_id}"
-
-
-def _iso(value: datetime | None) -> str | None:
-    if value is None:
-        return None
-    return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _chat_type(entity: Any) -> str:
-    if isinstance(entity, types.User):
-        return "private"
-    if isinstance(entity, types.Chat | types.ChatForbidden):
-        return "group"
-    if isinstance(entity, types.Channel) and entity.megagroup:
-        return "supergroup"
-    return "channel"
-
-
-def _display_name(entity: Any) -> str:
-    if isinstance(entity, types.User):
-        if entity.deleted:
-            return "Deleted Account"
-        name = " ".join(part for part in (entity.first_name, entity.last_name) if part)
-        return name or "(no name)"
-    return getattr(entity, "title", None) or "(no title)"
-
-
-def _views(result: Any) -> list[DialogView]:
-    entities: dict[tuple[str, int], Any] = {}
-    for entity in [*result.users, *result.chats]:
-        entities[TelethonSession.identity_of(entity)] = entity
-    tops = {(TelethonSession.identity_of(m.peer_id), m.id): m for m in result.messages}
-    views: list[DialogView] = []
-    for dialog in result.dialogs:
-        if not isinstance(dialog, types.Dialog):
-            continue  # folder entries are not chats
-        key = TelethonSession.identity_of(dialog.peer)
-        entity = entities.get(key)
-        if entity is None:
-            continue
-        top = tops.get((key, dialog.top_message))
-        mute_until = getattr(dialog.notify_settings, "mute_until", None)
-        views.append(
-            DialogView(
-                peer_type=key[0],
-                peer_id=key[1],
-                chat_type=_chat_type(entity),
-                display_name=_display_name(entity),
-                username=getattr(entity, "username", None),
-                unread_count=int(dialog.unread_count or 0),
-                is_archived=dialog.folder_id == 1,
-                is_muted=bool(mute_until and mute_until > datetime.now(UTC)),
-                last_message_at=_iso(getattr(top, "date", None)),
-                read_outbox_max_id=int(dialog.read_outbox_max_id or 0),
-                top_message_id=int(dialog.top_message or 0),
-                is_forum=bool(getattr(entity, "forum", False)),
-            )
-        )
-    return views
-
-
-@dataclass(frozen=True)
-class MessageView:
-    message_id: int
-    sent_at: str
-    outgoing: bool
-    text: str | None
-    sender_kind: str
-    sender: tuple[str, int] | None
-    sender_display_name: str | None
-    post_author: str | None
-    forum_topic: bool
-    reply_to_id: int | None
-    has_media: bool
-    media_kind: str | None
-    edited: bool
-    # Topic classification for get_context (design §4.1). Never exposed: the
-    # contract carries only forum_topic, and raw topic ids must not leave.
-    reply_to_top_id: int | None = None
-    topic_root: bool = False
-    # A47 (H2): ``(kind, mime, size)`` of a photo or a document, the facts its ``med_`` records
-    media_facts: tuple[str, str, int | None] | None = None
-
-
-def _photo_bytes(size: Any) -> int | None:
-    if isinstance(size, types.PhotoSizeProgressive):
-        return max(size.sizes) if size.sizes else None
-    if isinstance(size, types.PhotoCachedSize):
-        return len(size.bytes)
-    return int(size.size) if isinstance(size, types.PhotoSize) else None
-
-
-def _media_facts(media: Any) -> tuple[str, str, int | None] | None:
-    """A photo (always a JPEG; its largest size, the one ``utils.get_input_location`` picks) or
-    any document, with its declared MIME type; anything else has no ``med_`` (A47)."""
-    if isinstance(media, types.MessageMediaPhoto) and isinstance(media.photo, types.Photo):
-        full = [s for s in media.photo.sizes if _photo_bytes(s) is not None]
-        if not full:
-            return None
-        largest = max(full, key=lambda s: s.w * s.h)
-        return "photo", "image/jpeg", _photo_bytes(largest)
-    if isinstance(media, types.MessageMediaDocument) and isinstance(media.document, types.Document):
-        mime = media.document.mime_type if 3 <= len(media.document.mime_type or "") <= 128 else None
-        return "document", mime or "application/octet-stream", int(media.document.size)
-    return None
-
-
-def _uploaded_media(identity: str, kind: str) -> Any:
-    """A47 (H5): an uploaded file's ``InputMedia`` from its stored ref, or a refusal."""
-    parts = identity.split(":")
-    numbers = len(parts) == 5 and all(p.lstrip("-").isdigit() for p in parts[2:4])
-    if not numbers:
-        return ProviderResult("FAILED", "NOT_FOUND")
-    _tag, held_kind, file_id, access_hash, reference = parts
-    if held_kind != kind:
-        return ProviderResult("FAILED", "INVALID_ARGUMENT")  # a file never changes kind (Gf5)
-    try:
-        ref = bytes.fromhex(reference)
-    except ValueError:
-        return ProviderResult("FAILED", "NOT_FOUND")
-    if kind == "photo":
-        return types.InputMediaPhoto(types.InputPhoto(int(file_id), int(access_hash), ref))
-    return types.InputMediaDocument(types.InputDocument(int(file_id), int(access_hash), ref))
-
-
-def _media_kind(media: Any) -> str | None:
-    if media is None or isinstance(media, types.MessageMediaEmpty):
-        return None
-    return type(media).__name__.removeprefix("MessageMedia").lower() or "unknown"
-
-
-def _sender(
-    message: Any, chat: tuple[str, int], entities: dict[tuple[str, int], Any]
-) -> tuple[str, tuple[str, int] | None]:
-    if isinstance(message, types.MessageService):
-        return "service", None
-    from_peer = getattr(message, "from_id", None)
-    if from_peer is None:
-        if chat[0] == "user":
-            return "user", (None if message.out else chat)
-        if chat[0] == "channel" and not getattr(entities.get(chat), "megagroup", False):
-            return "channel", chat
-        return "unknown", None
-    try:
-        identity = TelethonSession.identity_of(from_peer)
-    except GatewayError:
-        return "unknown", None
-    if identity == chat and chat[0] == "channel":
-        if getattr(entities.get(chat), "megagroup", False):
-            return "anonymous_admin", None
-        return "channel", chat
-    return identity[0], identity
-
-
-def _message_view(
-    message: Any, chat: tuple[str, int], entities: dict[tuple[str, int], Any]
-) -> MessageView:
-    kind, sender = _sender(message, chat, entities)
-    service = isinstance(message, types.MessageService)
-    reply = getattr(message, "reply_to", None)
-    reply_to_id = None
-    reply_to_top_id = None
-    forum_topic = False
-    if isinstance(reply, types.MessageReplyHeader):
-        forum_topic = bool(reply.forum_topic)
-        if reply.reply_to_peer_id is None and reply.reply_to_msg_id:
-            reply_to_id = int(reply.reply_to_msg_id)
-        if reply.reply_to_top_id:
-            reply_to_top_id = int(reply.reply_to_top_id)
-    topic_root = service and isinstance(
-        getattr(message, "action", None), types.MessageActionTopicCreate
-    )
-    media_kind = None if service else _media_kind(getattr(message, "media", None))
-    entity = entities.get(sender) if sender is not None else None
-    return MessageView(
-        message_id=int(message.id),
-        sent_at=_iso(message.date) or "1970-01-01T00:00:00Z",
-        outgoing=bool(message.out),
-        text=None if service else (message.message or None),
-        sender_kind=kind,
-        sender=sender,
-        sender_display_name=_display_name(entity) if entity is not None else None,
-        post_author=getattr(message, "post_author", None),
-        forum_topic=forum_topic,
-        reply_to_id=reply_to_id,
-        has_media=media_kind is not None,
-        media_kind=media_kind,
-        edited=bool(getattr(message, "edit_date", None)) and not bool(message.edit_hide),
-        reply_to_top_id=reply_to_top_id,
-        topic_root=topic_root,
-        media_facts=None if service else _media_facts(getattr(message, "media", None)),
-    )
-
-
-@dataclass(frozen=True)
-class SearchPage:
-    """One per-peer search page: views plus Telegram's own completeness signals."""
-
-    views: list[MessageView]
-    exhausted: bool
-    inexact: bool
-    next_offset: int | None
-    examined: int = 0  # entries Telegram returned, before dropping deleted or foreign ones
-
-
-def _page_end(result: Any, limit: int, chat: tuple[str, int]) -> tuple[int | None, bool]:
-    """``(next offset, or None on the last page; whether another chat's entry appeared)``.
-
-    One copy of the stop rule, for history and search alike. A short page is
-    *not* the end: Telethon 1.45.0 (``client/messages.py:213-225``) documents
-    that channels withhold messages, so it stops only on an empty page, a
-    non-slice ``messages.Messages`` (everything), or a highest id within the
-    limit (ids start at 1). The offset comes from this chat's own entries
-    only, so a foreign entry can never steer it past hits.
-    """
-    raw = list(result.messages)
-    foreign = any(getattr(m, "peer_id", None) is not None and not _belongs(m, chat) for m in raw)
-    own = [int(m.id) for m in raw if getattr(m, "peer_id", None) is None or _belongs(m, chat)]
-    last = not own or isinstance(result, types.messages.Messages) or max(own) <= limit
-    return (None if last else min(own)), foreign
-
-
-def _belongs(message: Any, chat: tuple[str, int]) -> bool:
-    try:
-        return TelethonSession.identity_of(message.peer_id) == chat
-    except GatewayError:
-        return False

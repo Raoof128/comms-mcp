@@ -75,7 +75,10 @@ def test_duplicate_update_harmless(conn):
     assert len(events) == 1 and events[0].provider_event_ref == "-1000000000077:10"
     assert events[0].transport == "telegram" and events[0].kind == "message"
     assert "salam" not in repr(events[0])
-    assert conn.execute("SELECT count(*) FROM user_updates").fetchone()[0] == 1
+    # R-TG5: the reference is kept, the text never reaches the disk
+    assert conn.execute("SELECT event_ref, payload FROM user_updates").fetchall() == [
+        ("-1000000000077:10", "{}")
+    ]
 
 
 def test_a_failing_sink_rolls_back_its_update(conn):

@@ -99,14 +99,18 @@ request or frame (32 KiB raw per chunk, slice or inline file). Exit: `tests/secu
 - **Exit test:** `tests/security/test_relay_exit.py`.
 **Instagram, proposed A49** (branch `comms-instagram-spec`; spec `docs/instagram-spec-v0.6.md`; plan `docs/superpowers/plans/2026-10-04-comms-instagram.md`; not adopted until ruling R-IG0):
 - **The actor.** `instagram`, one per account (`iga_`), over `graph.instagram.com` pinned in `transports/instagram/http.py`. Accounts live in `comms.json` (`instagram.accounts`: label, `writes`, `dms`) and in three tables of their own (schema v10; v11 lets the ledger record a Story, R-IG10); tokens are `meta-ig-access-token.<alias>`, added at the hidden prompt with `comms transport instagram account add`.
-- **The tools.** 24 `comms_instagram_*` tools (16 reads, 8 writes; 154 in the catalog; Story reads R-IG11). Every id is a ref (`igk_`, `igm_`, `igc_`, `igp_`); captions, comments and DMs only in `untrusted_text`. Publishing (posts, Reels, carousels and Stories) is three single-effect CREATEs on the `igk_` ledger (the 400-a-day budget); four tools carry `requires_user_interaction`.
-- **Evidence:** rulings R-IG1 to R-IG11 in `docs/verification/comms-v0.3-rulings.md`; live gates GI-1 to GI-8 in `docs/runbooks/live-acceptance-instagram.md` (owner-run).
+- **The tools.** 27 `comms_instagram_*` tools (17 reads, 10 writes; 157 in the catalog; Story reads R-IG11; container status, comment and private reply R-CAT1). Every id is a ref (`igk_`, `igm_`, `igc_`, `igp_`); captions, comments and DMs only in `untrusted_text`. Publishing (posts, Reels, carousels and Stories) is three single-effect CREATEs on the `igk_` ledger (the 400-a-day budget); six tools carry `requires_user_interaction`. Every caption, comment and DM is laid out by `transports/instagram/layout.py` (R-IG12). The daemon refreshes a token near expiry; an expired one needs `account reauth <alias>`.
+- **Evidence:** rulings R-IG1 to R-IG12 and R-CAT1 in `docs/verification/comms-v0.3-rulings.md`; live gates GI-1 to GI-8 in `docs/runbooks/live-acceptance-instagram.md` (owner-run).
 - **Exit test:** `tests/security/test_instagram_exit.py`.
 **Pinterest, proposed A50** (branch `comms-pinterest`; spec `docs/pinterest-spec-v0.1.md`; plan `docs/superpowers/plans/2026-11-02-comms-pinterest.md`; not adopted until ruling R-PN0):
 - **The actor.** `pinterest`, one per account (`pna_`), over Pinterest REST API v5 pinned in `transports/pinterest/http.py` (`api.pinterest.com`, or the sandbox host for an account marked `sandbox`). Accounts live in `comms.json` (`pinterest`: `app_id`, `redirect_uri`, `daily_pin_budget`, `accounts` with label, `writes`, `sandbox`) and in four tables of their own (schema v12). OAuth: `comms credential set pinterest-app-secret`, `comms transport pinterest auth-url <alias>`, then the code at the hidden prompt with `comms transport pinterest account add <alias>`; two staged secrets per account (`pinterest-access-token.<alias>`, 30 days; `pinterest-refresh-token.<alias>`, 60 days, `comms transport pinterest token refresh`).
-- **The tools.** 18 `comms_pinterest_*` tools (13 reads, 5 writes; 172 in the catalog). Every id is a ref (`pnb_`, `pnp_`, `pnv_`); titles, descriptions and board names only under `untrusted` or `untrusted_text`. A Pin is one CREATE on the `pnp_` ledger (the comms-side daily budget, default 50); a video is one upload of a staged `upl_` (16 MiB) to Pinterest's signed URL under `amazonaws.com`, then a Pin once `media_status` is `succeeded`. Three tools carry `requires_user_interaction`. Pinterest's Trial access shows API-created Pins only to their creator; Standard access needs Pinterest's review.
+- **The tools.** 18 `comms_pinterest_*` tools (13 reads, 5 writes; 175 in the catalog). Every id is a ref (`pnb_`, `pnp_`, `pnv_`); titles, descriptions and board names only under `untrusted` or `untrusted_text`. A Pin is one CREATE on the `pnp_` ledger (the comms-side daily budget, default 50); a video is one upload of a staged `upl_` (16 MiB) to Pinterest's signed URL under `amazonaws.com`, then a Pin once `media_status` is `succeeded`. Three tools carry `requires_user_interaction`. Pinterest's Trial access shows API-created Pins only to their creator; Standard access needs Pinterest's review.
 - **Evidence:** rulings R-PN1 and R-PN2 in `docs/verification/comms-v0.3-rulings.md`; live gates GP-1 to GP-7 in `docs/runbooks/live-acceptance-pinterest.md` (owner-run).
 - **Exit test:** `tests/security/test_pinterest_exit.py`.
+**Instagram and Telegram audit** (branch `comms-audit-fixes`, 2026-12-25; rulings R-TG5 to R-TG7, R-IG12, R-CAT1):
+- **Threads.** Tool calls run on `runtime/lanes.py`; one `Turn` (`core/turn.py`) guards `comms.db` and is given up only inside `provider_io` (`transports/net.py`). New provider calls must go through it.
+- **The Telethon adapter** is `telethon_adapter.py` (session, client, sends) plus `mtproto_rpcs.py`, `mtproto_admin.py`, `mtproto_views.py` and `mtproto_refusals.py`; no other module imports Telethon.
+- **Not live yet:** none of it has been run against Telegram or Meta.
 **Renamed to `comms-mcp`** (2026-10-05): the GitHub repository and the Python distribution
 (`pyproject.toml`, `uv.lock`). Everything frozen keeps its name: the `telegram-mcp` console script,
 the Keychain service, `/private/var/run/telegram-mcp`, logger names and every wire. The public
@@ -141,8 +145,8 @@ logged in since 2026-09-28 and were driven live (rulings R-TG1 to R-TG4). Instag
 ```bash
 uv sync --locked
 uv run python scripts/extract_contracts.py --check
-uv run pytest -q                                  # 5919 passed, 4 skipped
-uv run python scripts/e2e_smoke.py                # 118 checks, end to end (44 against a real daemon; every tool swept; the relay under wrangler dev)
+uv run pytest -q                                  # 6292 collected; two time budgets can miss on a loaded Mac
+uv run python scripts/e2e_smoke.py                # 127 checks, end to end (53 against a real daemon; every tool swept; the relay under wrangler dev)
 uv run pytest tests/formal -q -s                  # 57 passed: 544 states/22 assertions; campaign 96,528/11; operations 4,728
 uv run ruff check src tests scripts
 uv run ruff format --check src tests scripts
@@ -238,6 +242,7 @@ print their plan with `--dry-run`.
 
 The live runtime runs under the owner's own user instead: state in
 `~/Library/Application Support/comms/state`, the runtime directory beside it in `…/comms/run`,
-and the daemon on `local_port` 8866 (8766 and 8767 stay free for the gate's host probes). Nothing
-restarts the daemon yet, so check it is listening before live work, and stop it before the full
+and the daemon on `local_port` 8866 (8766 and 8767 stay free for the gate's host probes). The
+daemon is started when it is needed, never at login (the owner's choice, 2026-12-25; `scripts/install_launch_agent.sh` exists
+and is not installed), so check it is listening before live work, and stop it before the full
 gate. The WhatsApp relay is `https://comms-relay.raoof-r12.workers.dev`.
