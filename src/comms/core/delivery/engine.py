@@ -17,7 +17,7 @@ from datetime import datetime
 from typing import Any, Protocol
 
 from comms.core import timeutil
-from comms.core.audit.integrity import require_not_degraded
+from comms.core.audit.integrity import is_degraded, require_not_degraded
 from comms.core.campaigns.drafts import LifecycleError, load
 from comms.core.campaigns.resolve import path_is_valid
 from comms.core.delivery.reducer import Evidence, bind_provider_ref, reduce
@@ -121,6 +121,8 @@ class Engine:
             transport = self._transports[transport_name]
             frozen = self._claim(job_id, generation_ref, transport)
             if not isinstance(frozen, tuple):
+                if frozen == "paused":
+                    break
                 skipped += frozen == "skipped"
                 if frozen == "collision":
                     outcomes[ResultKind.FAILED_PERMANENT.value] += 1  # never sent
@@ -153,6 +155,10 @@ class Engine:
         conn = self._conn
         now = self._now()
         with write_tx(conn):
+            # The latch can trip during the previous delivery. Even revalidation can
+            # make a pending job terminal, so leave it untouched until audit repair.
+            if is_degraded(conn):
+                return "paused"
             row = conn.execute(
                 "SELECT j.ref, j.state, j.transport, i.identity, j.payload, j.payload_digest,"
                 " j.idempotency_key, j.attempt_count FROM delivery_jobs j"

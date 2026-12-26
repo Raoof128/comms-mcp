@@ -19,6 +19,9 @@ class FakeSender:
     def __init__(self, outcome):
         self.outcome, self.sent = outcome, []
 
+    def is_connected(self):
+        return True
+
     def send(self, request, ordered=False):
         self.sent.append(qualified(request))
         future = asyncio.get_running_loop().create_future()

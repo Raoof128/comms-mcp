@@ -20,6 +20,7 @@ __all__ = [
     "StepRow",
     "add_steps",
     "before_call",
+    "effects_since",
     "find",
     "finish",
     "finish_step",
@@ -174,6 +175,21 @@ def mark_degraded(conn: Any, mutation_id: int) -> None:
 def before_call(conn: Any) -> None:
     """No provider call is ever made with a comms.db transaction open (R18)."""
     io_guard(conn)
+
+
+def effects_since(conn: Any, *, tool: str, target_ref: str, since: str) -> int:
+    """Count completed and possible effects on one target.
+
+    A provider can act after a request starts. Use the completion timestamp so a slow request
+    still counts when the rolling cutoff falls between dispatch and the provider's answer.
+    Each unresolved in-flight mutation reserves one slot until it settles.
+    """
+    row = conn.execute(
+        "SELECT count(*) FROM mutations WHERE tool = ? AND target_refs = ?"
+        " AND state != 'FAILED' AND (finished_at IS NULL OR finished_at >= ?)",
+        (tool, json.dumps([target_ref]), since),
+    ).fetchone()
+    return int(row[0])
 
 
 def interrupted(conn: Any) -> list[tuple[int, str]]:

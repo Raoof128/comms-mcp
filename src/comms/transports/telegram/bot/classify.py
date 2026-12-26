@@ -50,6 +50,16 @@ PERMANENT_DESCRIPTIONS = frozenset(
         "Forbidden: bot was kicked from the supergroup chat",
         "Forbidden: bot is not a member of the channel chat",
         "Forbidden: bot is not a member of the supergroup chat",
+        # R-TG5, worded as telegram-bot-api's Client.cpp and td write them
+        "Bad Request: message to be replied not found",
+        "Bad Request: message to forward not found",
+        "Bad Request: message thread not found",
+        "Bad Request: message can't be forwarded",
+        "Bad Request: TOPIC_CLOSED",
+        "Bad Request: TOPIC_DELETED",
+        "Forbidden: bot was kicked from the channel chat",
+        "Forbidden: bot is not a member of the group chat",
+        "Forbidden: the group chat was deleted",
     }
 )
 
@@ -70,9 +80,47 @@ ADMIN_REFUSALS: Mapping[str, str] = MappingProxyType(
                 "Forbidden: bot was kicked from the supergroup chat",
                 "Forbidden: bot is not a member of the channel chat",
                 "Forbidden: bot is not a member of the supergroup chat",
+                # R-TG5: one message, a pin, the group's own settings, and refused sends
+                "Bad Request: message can't be edited",
+                "Bad Request: message can't be deleted",
+                "Bad Request: message can't be deleted for everyone",
+                "Bad Request: message can't be forwarded",
+                "Bad Request: not enough rights to manage pinned messages in the chat",
+                "Bad Request: not enough rights to change chat title",
+                "Bad Request: not enough rights to change chat photo",
+                "Bad Request: not enough rights to set chat description",
+                "Bad Request: not enough rights to manage chat join requests",
+                "Bad Request: not enough rights to send text messages to the chat",
+                "Bad Request: have no rights to send a message",
+                "Bad Request: TOPIC_CLOSED",
+                "Forbidden: bot was blocked by the user",
+                "Forbidden: user is deactivated",
+                "Forbidden: bot can't initiate conversation with a user",
+                "Forbidden: bot was kicked from the channel chat",
+                "Forbidden: bot is not a member of the group chat",
+                "Forbidden: the group chat was deleted",
             ),
             "NOT_AUTHORIZED",
         ),
+        **dict.fromkeys(
+            (
+                "Bad Request: message to edit not found",
+                "Bad Request: message to delete not found",
+                "Bad Request: message to pin not found",
+                "Bad Request: message to unpin not found",
+                "Bad Request: message to react not found",
+                "Bad Request: message to forward not found",
+                "Bad Request: message to be replied not found",
+                "Bad Request: message thread not found",
+                "Bad Request: MESSAGE_ID_INVALID",
+                "Bad Request: TOPIC_DELETED",
+            ),
+            "TARGET_NOT_FOUND",
+        ),
+        "Bad Request: message text is empty": "INVALID_ARGUMENT",
+        "Bad Request: message is too long": "INVALID_ARGUMENT",
+        "Bad Request: PEER_ID_INVALID": "DESTINATION_NOT_FOUND",
+        "Bad Request: group chat was upgraded to a supergroup chat": "DESTINATION_NOT_FOUND",
         "Bad Request: user not found": "TARGET_NOT_FOUND",
         "Bad Request: PARTICIPANT_ID_INVALID": "TARGET_NOT_FOUND",
         "Bad Request: chat not found": "DESTINATION_NOT_FOUND",
@@ -90,6 +138,10 @@ ALREADY_SET = frozenset(
         "Bad Request: CHAT_NOT_MODIFIED",
         "Bad Request: TOPIC_NOT_MODIFIED",
         "Bad Request: USER_ALREADY_PARTICIPANT",
+        (
+            "Bad Request: message is not modified: specified new message content and reply markup"
+            " are exactly the same as a current content and reply markup of the message"
+        ),
     }
 )
 

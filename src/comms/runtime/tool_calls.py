@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from comms.mcp.dispatch import AuthenticatedClient, Dispatcher
+from comms.mcp.dispatch import AuthenticatedClient, Dispatcher, Runner, ToolResult
 
 __all__ = ["OWNER_CLIENT", "tool_call_handler"]
 
@@ -20,14 +20,20 @@ OWNER_CLIENT = "cli_" + "o" * 26
 _OWNER = AuthenticatedClient(client_ref=OWNER_CLIENT, auth_kind="admin_peer")
 
 
-def tool_call_handler(dispatcher: Dispatcher) -> Callable[[Mapping[str, Any]], dict[str, Any]]:
-    def handle(args: Mapping[str, Any]) -> dict[str, Any]:
+def tool_call_handler(
+    dispatcher: Dispatcher, run: Runner | None = None
+) -> Callable[[Mapping[str, Any]], Any]:
+    """With ``run`` (the daemon's lanes) the answer is a coroutine, which ``adispatch`` awaits."""
+
+    def checked(args: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
         if set(args) != {"tool", "arguments"}:
             raise ValueError("tool call takes tool and arguments")
         tool, arguments = args["tool"], args["arguments"]
         if not isinstance(tool, str) or not isinstance(arguments, Mapping):
             raise ValueError("tool call takes a tool name and an arguments object")  # noqa: TRY004 -- the admin router maps ValueError to MALFORMED_REQUEST
-        result = dispatcher.call(_OWNER, tool, dict(arguments))
+        return tool, dict(arguments)
+
+    def answer(tool: str, arguments: dict[str, Any], result: ToolResult) -> dict[str, Any]:
         structured = dict(result.structured) if result.error_code is None else None
         return {
             "tool": tool,
@@ -37,4 +43,12 @@ def tool_call_handler(dispatcher: Dispatcher) -> Callable[[Mapping[str, Any]], d
             "result": structured,
         }
 
-    return handle
+    def handle(args: Mapping[str, Any]) -> dict[str, Any]:
+        tool, arguments = checked(args)
+        return answer(tool, arguments, dispatcher.call(_OWNER, tool, arguments))
+
+    async def handle_in_lane(args: Mapping[str, Any]) -> dict[str, Any]:
+        tool, arguments = checked(args)
+        return answer(tool, arguments, await dispatcher.acall(_OWNER, tool, arguments, run))
+
+    return handle if run is None else handle_in_lane

@@ -74,6 +74,9 @@ class FakeClient:
     def add_event_handler(self, callback: Any, event: Any = None) -> None:
         self.handlers.append((callback, event))
 
+    def is_connected(self) -> bool:
+        return self.connected
+
     async def connect(self) -> None:
         self.connected = True
 

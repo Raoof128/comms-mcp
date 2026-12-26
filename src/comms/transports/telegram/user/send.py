@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -45,14 +45,16 @@ class Forwarder(Protocol):
 
 class MediaSender(Protocol):
     async def send_media_once(
-        self, peer: Any, media: Any, caption: str, random_id: int, *, timeout: float
-    ) -> SendAttempt: ...
+        self, peer: Any, media: Any, caption: str, random_id: int, *, timeout: float,
+        options: Mapping[str, Any] | None = None,
+    ) -> SendAttempt: ...  # fmt: skip
 
 
 class TextSender(Protocol):
     async def send_text_once(
-        self, peer: Any, text: str, random_id: int, *, timeout: float, reply_to: int | None = None
-    ) -> SendAttempt: ...
+        self, peer: Any, text: str, random_id: int, *, timeout: float,
+        reply_to: int | None = None, options: Mapping[str, Any] | None = None,
+    ) -> SendAttempt: ...  # fmt: skip
 
 
 def random_id_for(idempotency_key: str) -> int:
@@ -75,10 +77,11 @@ async def send(
     *,
     clock: Callable[[], float] = time.monotonic,
     reply_to: int | None = None,
+    options: Mapping[str, Any] | None = None,
 ) -> DeliveryResult:
     async def once(remaining: float) -> SendAttempt:
         return await session.send_text_once(
-            peer, text, random_id, timeout=remaining, reply_to=reply_to
+            peer, text, random_id, timeout=remaining, reply_to=reply_to, options=options
         )
 
     return await _reconciled(once, chat, clock)
@@ -113,12 +116,15 @@ async def send_media(
     random_id: int,
     *,
     clock: Callable[[], float] = time.monotonic,
+    options: Mapping[str, Any] | None = None,
 ) -> DeliveryResult:
     """A photo or document (A47 H4): deduplicated by ``random_id`` exactly as a send; the file
     was uploaded once before, and the one reissue reuses it."""
 
     async def once(remaining: float) -> SendAttempt:
-        return await session.send_media_once(peer, media, caption, random_id, timeout=remaining)
+        return await session.send_media_once(
+            peer, media, caption, random_id, timeout=remaining, options=options
+        )
 
     return await _reconciled(once, chat, clock)
 
@@ -139,6 +145,8 @@ async def _reconciled(
         return DeliveryResult(ResultKind.FAILED_PERMANENT)
     if first.outcome == "flood":
         return DeliveryResult(ResultKind.FAILED_TRANSIENT, retry_after=first.retry_after)
+    if first.outcome == "unsent":  # nothing left this process: safe to try again later
+        return DeliveryResult(ResultKind.FAILED_TRANSIENT)
     if first.outcome != "ambiguous" or clock() - started >= RECONCILE_WINDOW_S:
         return DeliveryResult(ResultKind.OUTCOME_UNKNOWN)
     second = await attempt()  # the one identical reissue: Telegram dedupes by random_id

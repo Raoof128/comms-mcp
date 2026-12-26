@@ -16,18 +16,38 @@ from comms.core.providers import media
 from comms.core.providers.capability import Capability as C
 from comms.transports.telegram import chat_specs as specs
 from comms.transports.telegram.args import boolean, positive_int, take, text
+from comms.transports.telegram.media_args import send_media_fields
+from comms.transports.telegram.message_args import GENERAL_TOPIC, formatted, split_options
 
 __all__ = ["MESSAGE_SPECS", "TEXT_MAX"]
 
 TEXT_MAX = 4096
 
 
+def _dressed(fields: dict[str, Any], key: str, options: Mapping[str, Any]) -> dict[str, Any]:
+    """``fields`` with its text parsed, and the options that change something under
+    ``options`` (R-CAT1); a plain message is ``fields`` itself."""
+    body, entities = formatted(fields[key], options)
+    dress: dict[str, Any] = {"entities": entities} if entities else {}
+    if options.get("silent"):
+        dress["silent"] = True
+    if options.get("link_preview") is False:
+        dress["no_webpage"] = True
+    if options.get("message_thread_id", GENERAL_TOPIC) != GENERAL_TOPIC:
+        dress["topic"] = options["message_thread_id"]
+    return {**fields, key: body, **({"options": dress} if dress else {})}
+
+
 def _send(args: Mapping[str, Any]) -> dict[str, Any]:
-    return take(args, {"text": text(1, TEXT_MAX)}, {"reply_to_message_id": positive_int})
+    rest, options = split_options(args, "format", "silent", "link_preview", "message_thread_id")
+    fields = take(rest, {"text": text(1, TEXT_MAX)}, {"reply_to_message_id": positive_int})
+    return _dressed(fields, "text", options)
 
 
 def _edit(args: Mapping[str, Any]) -> dict[str, Any]:
-    return take(args, {"message_id": positive_int, "text": text(1, TEXT_MAX)}, {})
+    rest, options = split_options(args, "format", "link_preview")
+    fields = take(rest, {"message_id": positive_int, "text": text(1, TEXT_MAX)}, {})
+    return _dressed(fields, "text", options)
 
 
 def _delete(args: Mapping[str, Any]) -> dict[str, Any]:
@@ -43,30 +63,19 @@ def _pin(args: Mapping[str, Any]) -> dict[str, Any]:
     return take(args, {"message_id": positive_int, "pinned": boolean}, {})
 
 
-_MEDIA_FIELDS = frozenset({"kind", "caption", "data", "mime", "media_id"})
-
-
 def send_media(args: Mapping[str, Any]) -> dict[str, Any]:
     """A47 (H4): a photo or a document from bytes or from a held file, checked before any
     call; the caption is empty when none is given."""
-    kind = args.get("kind")
-    if (
-        kind not in media.KINDS
-        or set(args) - _MEDIA_FIELDS
-        or ("data" in args) == ("media_id" in args)
-    ):
-        raise ValueError("operation arguments are malformed")
-    spec: dict[str, Any] = {"kind": kind, "caption": media.caption(args.get("caption", ""))}
+    args, options = split_options(args, "format", "silent", "message_thread_id")
+    kind, caption = send_media_fields(args)
+    fields: dict[str, Any] = {"kind": kind, "caption": caption}
     if "data" in args:
-        data, mime = args["data"], args.get("mime")
-        if not isinstance(data, bytes) or not data or not isinstance(mime, str):
-            raise ValueError("operation arguments are malformed")
-        if kind == "photo" and media.image_type(data) is None:
-            raise ValueError("photo refused")  # a JPEG or PNG
-        return {**spec, "data": data, "mime": mime}
-    if not isinstance(args["media_id"], str) or ":" not in args["media_id"]:
+        fields.update(data=args["data"], mime=args["mime"])
+    elif ":" in args["media_id"]:
+        fields["media_id"] = args["media_id"]
+    else:
         raise ValueError("operation arguments are malformed")
-    return {**spec, "media_id": args["media_id"]}
+    return _dressed(fields, "caption", options)
 
 
 def media_upload(args: Mapping[str, Any]) -> dict[str, Any]:
@@ -86,7 +95,7 @@ MESSAGE_SPECS = {
     C.MESSAGE_EDIT: _edit,
     C.MESSAGE_DELETE: _delete,
     C.MESSAGE_PIN: _pin,
-    C.MESSAGE_MARK_READ: _mark_read,
-    C.MESSAGE_SEND_MEDIA: send_media,  # A47 (H4): keyed by random_id, like a send  # A47: a person's conversation only (``UserAdmin``)
+    C.MESSAGE_MARK_READ: _mark_read,  # A47: a person's conversation only (``UserAdmin``)
+    C.MESSAGE_SEND_MEDIA: send_media,  # A47 (H4): keyed by random_id, like a send
     C.MESSAGE_FORWARD: specs.forward,  # G7: keyed like a send (random_id from the op key)
 }

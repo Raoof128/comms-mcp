@@ -19,7 +19,12 @@ NETWORK_MODULES = {
     "transports/whatsapp/cloud/media.py",
     "transports/whatsapp/relay_client.py",  # A48: the relay's one pinned origin
     "transports/instagram/http.py",  # proposed A49: graph.instagram.com, pinned in code
+    "transports/pinterest/http.py",  # proposed A50: api.pinterest.com (or its sandbox), pinned
+    "transports/pinterest/upload.py",  # proposed A50: the one upload under amazonaws.com
     "transports/telegram/telegram/telethon_adapter.py",
+    "transports/telegram/telegram/mtproto_admin.py",  # R-TG7: builders; holds no client
+    "transports/telegram/telegram/mtproto_refusals.py",  # R-TG7: error classes; holds no client
+    "transports/telegram/telegram/mtproto_views.py",  # R-TG7: views; holds no client
     "mcp/stdio_proxy.py",  # comms v0.3 D29: loopback to the daemon's /mcp only (it refuses others)
     "runtime/selftest.py",  # D39-PRE E11c: a scripted MockTransport only (pinned below)
     "runtime/selftest_relay.py",  # A48 R5: the selftest's loopback route to `wrangler dev`

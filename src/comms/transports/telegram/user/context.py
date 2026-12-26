@@ -5,8 +5,9 @@ The Phase-4 read engine without its authority wrapper: the adapter's reviewed re
 Telegram's own signal, ``_page_end``) bounded by the same §13.2 ``PageBudget`` (bytes and
 32,000 codepoints) and field clamps. No policy, disclosure budget, ref store or project
 snapshot is consulted here; the Part D context service owns those. Everything is
-``telegram_live``; provider text sits under ``untrusted`` (A32). When the page budget cuts a
-page short, the cursor resumes right after the last item kept.
+``telegram_live``; provider text sits under ``untrusted`` (A32), and an item whose text was cut
+says ``truncated``. When the page budget cuts a page short, the cursor resumes at the first item
+left out.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from typing import Any, Protocol
 from comms.core import timeutil
 from comms.core.providers.protocols import ContextPage, ContextQuery, ContextRefused
 from comms.transports.telegram.args import take, text
-from comms.transports.telegram.page_bounds import NAME_MAX, TEXT_MAX, PageBudget, clamp
+from comms.transports.telegram.page_bounds import NAME_MAX, TEXT_MAX, PageBudget, centred, clamp
 from comms.transports.telegram.peers import marked_chat_id, unmark_chat_id
 from comms.transports.telegram.telegram.deadline import Deadline, WorkBudget
 from comms.transports.telegram.telegram.errors import GatewayError
@@ -104,12 +105,14 @@ class UserContext:
         elif kind == "around":
             fields = take(args, {"message_id": _cursor_int}, {"before": _span, "after": _span})
         elif kind == "thread":  # R-TG4: the replies to one message, by messages.getReplies
-            fields = take(args, {"message_id": _cursor_int}, {"limit": _limit})
+            fields = take(args, {"message_id": _cursor_int}, {"limit": _limit, "cursor": _cursor})
         elif kind == "search":
             fields = take(args, {"query": text(1, 256)}, {"limit": _limit, "cursor": _cursor})
         elif kind == "members":
             fields = take(args, {}, {"limit": _limit, "cursor": _cursor})
-        elif kind in ("admins", "permissions"):  # G6
+        elif kind == "admins":  # G6: the cursor is how many were already given
+            fields = take(args, {}, {"cursor": _cursor})
+        elif kind == "permissions":  # G6
             fields = take(args, {}, {})
         elif kind == "member":  # G6: one member's standing, by marked user id
             fields = take(args, {"user_id": _cursor}, {})
@@ -139,6 +142,7 @@ class UserContext:
         stamp = {"source": PROVENANCE, "observed_at": observed}
         items: list[dict[str, Any]]
         after: Any
+        resume: list[Any]  # resume[i] is the offset that continues after items[i]
         if kind == "invites":
             invites, after = await self._session.exported_invites(
                 *peer,
@@ -153,6 +157,7 @@ class UserContext:
                  "requested": i.requested, "untrusted": {"title": i.title} if i.title else {}}
                 for i in invites
             ]  # fmt: skip
+            resume = [_position(i.date, i.link) for i in invites]
             after = [int(after[0].timestamp()), after[1]] if after else None
         elif kind == "join_requests":
             rows, after = await self._session.join_requests(
@@ -166,6 +171,7 @@ class UserContext:
                  "untrusted": {"name": clamp(name, NAME_MAX)[0]} if name else {}}
                 for uid, date, name in rows
             ]  # fmt: skip
+            resume = [_position(date, uid) for uid, date, _name in rows]
             after = [int(after[0].timestamp()), after[1]] if after else None
         elif kind in ("topics", "topic"):
             if peer[0] != "channel":
@@ -185,6 +191,8 @@ class UserContext:
                  "hidden": bool(x.hidden), "untrusted": {"name": clamp(x.title, NAME_MAX)[0]}}
                 for x in topics
             ]  # fmt: skip
+            # a topic read by id is one row and has no offset
+            resume = [] if ids else [_position(x.date, x.top_message, x.id) for x in topics]
             after = [int(after[0].timestamp()), after[1], after[2]] if after else None
         else:  # admin_log: event kinds only, no content; a basic group has none
             if peer[0] != "channel":
@@ -197,8 +205,13 @@ class UserContext:
                 {**stamp, "event_id": eid, "at": _stamp(date), "user_id": uid, "action": action}
                 for eid, date, uid, action in events
             ]  # fmt: skip
+            resume = [[eid, 0] for eid, _date, _uid, _action in events]
             after = [min(e[0] for e in events), 0] if len(events) == limit and events else None
-        return ContextPage(tuple(items), PROVENANCE, json.dumps(after) if after else None)
+        return _page(
+            items,
+            json.dumps(after) if after else None,
+            [json.dumps(position) for position in resume] or None,
+        )
 
     async def _read(
         self, kind: str, peer: tuple[str, int], fields: Mapping[str, Any]
@@ -214,11 +227,16 @@ class UserContext:
         if kind == "thread":
             if peer[0] == "user":
                 raise ContextRefused("PROVIDER_UNSUPPORTED")  # a private chat has no threads
+            root = int(fields["message_id"])
             views = await self._session.fetch_replies(
-                *peer, int(fields["message_id"]), offset_id=0, add_offset=0,
+                *peer, root, offset_id=int(fields.get("cursor", 0)), add_offset=0,
                 limit=fields.get("limit", 20), min_id=0, max_id=0, **common,
             )  # fmt: skip
-            return _page([_message(view, observed) for view in views], None, cursor_of=None)
+            # A short page is not the end (channels withhold messages), so page on until an
+            # empty one; a reply right after the root leaves nothing older.
+            oldest = min((view.message_id for view in views), default=0)
+            older = str(oldest) if oldest > root + 1 else None
+            return _messages([_message(view, observed) for view in views], older)
         if kind == "from":
             if peer[0] == "user":
                 raise ContextRefused("PROVIDER_UNSUPPORTED")
@@ -229,10 +247,12 @@ class UserContext:
             )  # fmt: skip
             items = [_message(view, observed) for view in result.views]
             next_cursor = str(result.next_offset) if result.next_offset is not None else None
-            return _page(items, next_cursor, cursor_of=True)
+            return _messages(items, next_cursor)
         if kind == "admins":
             rows = await self._session.fetch_admins(*peer, timeout=READ_TIMEOUT_S)
-            return _page([_member(row, observed) for row in rows], None, cursor_of=None)
+            given = int(fields.get("cursor", 0))
+            items = [_member(row, observed) for row in rows[given:]]
+            return _page(items, None, [str(given + n) for n in range(1, len(items) + 1)])
         if kind == "member":
             user_id = int(fields["user_id"])
             role, status = await self._session.fetch_participant(
@@ -251,7 +271,9 @@ class UserContext:
                 *peer, offset=offset, limit=fields.get("limit", 50), timeout=READ_TIMEOUT_S
             )
             items = [_member(row, observed) for row in rows]
-            return _page(items, str(more) if more is not None else None, cursor_of=None)
+            # A row the adapter skipped makes this offset low, never high: a repeat, not a gap.
+            resume = [str(offset + n) for n in range(1, len(items) + 1)]
+            return _page(items, str(more) if more is not None else None, resume)
         if kind == "search":
             result = await self._session.search_peer(
                 *peer,
@@ -283,7 +305,13 @@ class UserContext:
                 **common,
             )
         items = [_message(view, observed) for view in views]
-        return _page(items, str(below) if below is not None else None, cursor_of=kind != "around")
+        if kind == "around":
+            anchor = fields["message_id"]
+            before_it = [i for i in items if i["message_id"] <= anchor]
+            after_it = [i for i in reversed(items) if i["message_id"] > anchor]
+            window, cut = centred(_budget(), before_it, after_it)
+            return ContextPage(window, PROVENANCE, truncated=cut)
+        return _messages(items, str(below) if below is not None else None)
 
 
 def _offset(value: object) -> bool:
@@ -305,23 +333,38 @@ def _cursor_int(value: object) -> bool:
     return type(value) is int and value > 0
 
 
+def _budget() -> PageBudget:
+    return PageBudget({"items": [], "provenance": PROVENANCE, "next_cursor": "9" * 64})
+
+
 def _page(
-    items: list[dict[str, Any]], next_cursor: str | None, *, cursor_of: bool | None
+    items: list[dict[str, Any]], next_cursor: str | None, resume: list[str] | None
 ) -> ContextPage:
-    """Keep the longest prefix within the §13.2 caps; resume after the last one kept."""
-    budget = PageBudget({"items": [], "provenance": PROVENANCE, "next_cursor": "9" * 20})
+    """Keep the longest prefix within the §13.2 caps. When rows are left out the cursor resumes
+    after the last one kept (``resume[i]`` continues after ``items[i]``); ``None`` is a read
+    with no cursor."""
+    budget = _budget()
     kept = []
     for item in items:
         if not budget.take(item):
             break
         kept.append(item)
-    if len(kept) < len(items) and cursor_of:
-        next_cursor = str(kept[-1]["message_id"]) if kept else next_cursor
+    if len(kept) < len(items) and resume and kept:
+        next_cursor = resume[len(kept) - 1]
     return ContextPage(tuple(kept), PROVENANCE, next_cursor)
 
 
+def _messages(items: list[dict[str, Any]], next_cursor: str | None) -> ContextPage:
+    return _page(items, next_cursor, [str(item["message_id"]) for item in items])
+
+
+def _position(date: datetime | None, *rest: object) -> list[Any]:
+    """One list row as the offset Telegram pages from."""
+    return [int(date.timestamp()) if date else 0, *rest]
+
+
 def _message(view: Any, observed: str) -> dict[str, Any]:
-    body, _cut = clamp(view.text, TEXT_MAX)
+    body, cut = clamp(view.text, TEXT_MAX)
     name, _cut = clamp(view.sender_display_name or view.post_author, NAME_MAX)
     sender = view.sender
     untrusted = {k: v for k, v in (("text", body), ("sender_name", name)) if v is not None}
@@ -339,6 +382,8 @@ def _message(view: Any, observed: str) -> dict[str, Any]:
         "media_kind": view.media_kind,
         "edited": view.edited,
         "untrusted": untrusted,
+        **({"album": True} if getattr(view, "album", False) else {}),
+        **({"truncated": True} if cut else {}),
         **_media(getattr(view, "media_facts", None)),
     }
 

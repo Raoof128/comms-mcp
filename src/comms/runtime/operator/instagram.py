@@ -1,4 +1,4 @@
-"""``transport instagram account add|list|remove``, ``token refresh`` and ``doctor``
+"""``transport instagram account add|reauth|list|remove``, ``token refresh`` and ``doctor``
 (proposed A49, section 4.4; A13, A37).
 
 Adding an account is the staged credential rotation (stage, prove, activate, re-check) with one
@@ -13,7 +13,7 @@ Replies carry the alias, refs, versions, dates and the public username, never a 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from comms.core import timeutil
@@ -34,10 +34,12 @@ from comms.transports.instagram.config import InstagramSettings
 from comms.transports.instagram.doctor import findings
 from comms.transports.instagram.http import GraphIgApi, GraphTransportError
 
-__all__ = ["INSTAGRAM_HANDLERS", "TOKEN_LIFETIME", "InstagramOperator"]
+__all__ = ["INSTAGRAM_HANDLERS", "TOKEN_LIFETIME", "InstagramOperator", "token_replaced"]
 
 TOKEN_LIFETIME = timedelta(days=60)  # dashboard and refreshed tokens (section 2) ✅
 _MAX_LIFETIME = timedelta(days=90)
+REFRESH_WITHIN = timedelta(days=14)  # section 4.4: the daemon refreshes this close to expiry
+REFRESH_MIN_AGE = timedelta(hours=24)  # Meta refuses a younger token ✅
 
 
 class InstagramOperator:
@@ -69,11 +71,16 @@ class InstagramOperator:
 
     def probe(self, alias: str, token: bytes) -> tuple[str, str]:
         """``(user_id, username)`` for a candidate token; ``CredentialProofFailed`` otherwise."""
+        try:
+            return self.identity(alias, token)
+        except CommsError:
+            raise CredentialProofFailed("the token did not prove itself (GET /me)") from None
+
+    def identity(self, alias: str, token: bytes) -> tuple[str, str]:
+        """``probe`` with Meta's own refusal kept: ``NOT_AUTHORIZED`` when it rejects the token."""
         api = self._api(alias, token)
         try:
             return read_identity(api)
-        except CommsError:
-            raise CredentialProofFailed("the token did not prove itself (GET /me)") from None
         finally:
             api.close()
 
@@ -147,7 +154,7 @@ def _add(ctx: OperatorContext, args: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("the token is missing or too long")
     if store.account_by_alias(ctx.conn, alias) is not None:
         raise ValueError(
-            "the account is already added: use comms transport instagram token refresh"
+            "the account is already added: use comms transport instagram account reauth"
         )
     seen: dict[str, str] = {}
     failure: list[str] = []
@@ -222,55 +229,112 @@ def _remove(ctx: OperatorContext, args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _refresh(ctx: OperatorContext, args: dict[str, Any]) -> dict[str, Any]:
+def _new_token(ctx: OperatorContext, row: store.Account, lifetime: timedelta) -> None:
+    """One audited transaction: the account's token is new, so its lifetime starts again."""
+    with ctx.writer.transaction() as tx:
+        store.set_expiry(tx.conn, row.ref, now=tx.now, lifetime=lifetime)
+        tx.append(
+            "admin.instagram_account", subject_ref=row.ref, payload={"action": "token_refreshed"}
+        )
+
+
+def token_replaced(ctx: OperatorContext, purpose: str) -> None:
+    """``credential set|rotate`` stored a new token for a registered account: move its expiry
+    too, or the doctor keeps calling the working token expired."""
+    for row in store.live_accounts(ctx.conn):
+        if instagram_token_purpose(row.alias) == purpose:
+            _new_token(ctx, row, TOKEN_LIFETIME)
+
+
+def _reauth(ctx: OperatorContext, args: dict[str, Any]) -> dict[str, Any]:
+    """A new dashboard token for an account already added. Meta refuses to refresh an expired
+    token, so this is the one way back that keeps the account's ``iga_`` and its refs."""
     operator = _operator(ctx)
-    if bool(args.get("all")) == (args.get("alias") is not None):
-        raise ValueError("name one --alias, or --all")
-    aliases = (
-        [row.alias for row in store.live_accounts(ctx.conn)]
-        if args.get("all")
-        else [_alias(operator, args)]
-    )
-    results = []
-    for alias in aliases:
-        row = store.account_by_alias(ctx.conn, alias)
-        purpose = instagram_token_purpose(alias)
-        token = None if row is None else active_credential(ctx.conn, ctx.secrets, purpose)
-        if row is None or token is None:
-            results.append({"alias": alias, "refreshed": False, "reason": "not added"})
-            continue
+    alias = _alias(operator, args)
+    value = args.get("value")
+    if not isinstance(value, str) or not value or len(value) > 4096:
+        raise ValueError("the token is missing or too long")
+    row = store.account_by_alias(ctx.conn, alias)
+    if row is None:
+        raise ValueError("no such Instagram account: use comms transport instagram account add")
+    failure: list[str] = []
+
+    def prove(candidate: bytes) -> None:
         try:
-            fresh, lifetime = operator.refresh(alias, token)
+            if operator.probe(alias, candidate)[0] != row.user_id:
+                raise CredentialProofFailed("the token names another Instagram account")
         except CredentialProofFailed as refused:
-            results.append({"alias": alias, "refreshed": False, "reason": str(refused)})
-            continue
+            failure.append(str(refused))  # a fixed reason, never the value
+            raise
 
-        def prove(candidate: bytes, alias: str = alias, user_id: str = row.user_id) -> None:
-            if operator.probe(alias, candidate)[0] != user_id:
-                raise CredentialProofFailed("the refreshed token names another account")
+    try:
+        version = rotate_credential(
+            ctx.writer, ctx.secrets, instagram_token_purpose(alias), value.encode("utf-8"),
+            prove=prove, now=ctx.clock(),
+        )  # fmt: skip
+    except CredentialCheckFailed:
+        reason = failure[0] if failure else "Meta did not accept it"
+        raise ValueError(f"the token was not activated: {reason}") from None
+    _new_token(ctx, row, TOKEN_LIFETIME)
+    return {"account": row.ref, "alias": alias, "version": version,
+            "expires_at": timeutil.iso(ctx.clock() + TOKEN_LIFETIME), "reloaded": _reloaded(ctx)}  # fmt: skip
 
-        try:
-            version = rotate_credential(
-                ctx.writer, ctx.secrets, purpose, fresh, prove=prove, now=ctx.clock()
-            )
-        except CredentialCheckFailed:
-            results.append(
-                {
-                    "alias": alias,
-                    "refreshed": False,
-                    "reason": "the refreshed token did not prove itself",
-                }
-            )
-            continue
-        with ctx.writer.transaction() as tx:
-            store.set_expiry(tx.conn, row.ref, now=tx.now, lifetime=lifetime)
-            tx.append(
-                "admin.instagram_account",
-                subject_ref=row.ref,
-                payload={"action": "token_refreshed"},
-            )
-        results.append({"alias": alias, "refreshed": True, "version": version,
-                        "expires_at": timeutil.iso(ctx.clock() + lifetime)})  # fmt: skip
+
+def _due(row: store.Account, now: datetime) -> bool:
+    """Section 4.4: due within 14 days of expiry, once the token is 24 hours old (Meta refuses a
+    younger one). An expired token cannot be refreshed at all, so it is never due."""
+    left = timeutil.instant(row.expires_at) - now
+    return timedelta(0) < left <= REFRESH_WITHIN and (
+        now - timeutil.instant(row.obtained_at) >= REFRESH_MIN_AGE
+    )
+
+
+def _refresh_one(ctx: OperatorContext, operator: InstagramOperator, alias: str) -> dict[str, Any]:
+    def refused(reason: str) -> dict[str, Any]:
+        return {"alias": alias, "refreshed": False, "reason": reason}
+
+    row = store.account_by_alias(ctx.conn, alias)
+    purpose = instagram_token_purpose(alias)
+    try:
+        token = None if row is None else active_credential(ctx.conn, ctx.secrets, purpose)
+    except KeySlotError:  # one unreadable slot never stops the other accounts
+        return refused("the stored token cannot be read: use account reauth")
+    if row is None or token is None:
+        return refused("not added")
+    try:
+        fresh, lifetime = operator.refresh(alias, token)
+    except CredentialProofFailed as failure:
+        return refused(str(failure))
+
+    def prove(candidate: bytes) -> None:
+        if operator.probe(alias, candidate)[0] != row.user_id:
+            raise CredentialProofFailed("the refreshed token names another account")
+
+    try:
+        version = rotate_credential(
+            ctx.writer, ctx.secrets, purpose, fresh, prove=prove, now=ctx.clock()
+        )
+    except CredentialCheckFailed:
+        return refused("the refreshed token did not prove itself")
+    _new_token(ctx, row, lifetime)
+    return {"alias": alias, "refreshed": True, "version": version,
+            "expires_at": timeutil.iso(ctx.clock() + lifetime)}  # fmt: skip
+
+
+def _refresh(ctx: OperatorContext, args: dict[str, Any]) -> dict[str, Any]:
+    """``--alias``, ``--all``, or ``--due`` (what the daemon's own loop asks for)."""
+    operator = _operator(ctx)
+    chosen = (args.get("alias") is not None, bool(args.get("all")), bool(args.get("due")))
+    if sum(chosen) != 1:
+        raise ValueError("name one --alias, or --all, or --due")
+    if chosen[0]:
+        aliases = [_alias(operator, args)]
+    else:
+        now = ctx.clock()
+        aliases = [
+            row.alias for row in store.live_accounts(ctx.conn) if chosen[1] or _due(row, now)
+        ]
+    results = [_refresh_one(ctx, operator, alias) for alias in aliases]
     return {
         "results": results,
         "reloaded": _reloaded(ctx) if any(r["refreshed"] for r in results) else False,
@@ -292,7 +356,7 @@ def _doctor(ctx: OperatorContext, args: dict[str, Any]) -> dict[str, Any]:
 
     def identity(alias: str) -> str | None:
         try:
-            return operator.probe(alias, tokens[alias])[0]
+            return operator.identity(alias, tokens[alias])[0]  # the doctor names a refusal
         except CredentialProofFailed:
             return None
 
@@ -301,6 +365,7 @@ def _doctor(ctx: OperatorContext, args: dict[str, Any]) -> dict[str, Any]:
 
 INSTAGRAM_HANDLERS: dict[tuple[str, ...], OperatorHandler] = {
     ("transport", "instagram", "account", "add"): _add,
+    ("transport", "instagram", "account", "reauth"): _reauth,
     ("transport", "instagram", "account", "list"): _list,
     ("transport", "instagram", "account", "remove"): _remove,
     ("transport", "instagram", "token", "refresh"): _refresh,

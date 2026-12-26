@@ -1,15 +1,14 @@
-# Telegram MCP gateway — working agreement
+# Comms MCP gateway — working agreement
 
-Telegram and WhatsApp comms gateway for one owner (read-only through comms
-v0.2; typed writes under `owner_full_admin` since v0.3), with project isolation and
-accountable disclosure. Since comms spec v0.2 (`docs/comms-spec-v0.2.md`) an
-owner command is the authorization: there is no consent ceremony and no Touch
-ID anywhere. The frozen product specification is
+Comms serves one owner across Telegram, WhatsApp and the proposed Instagram and
+Pinterest actors. The current catalog contains 175 tools. Version 0.3 introduced
+typed writes under `owner_full_admin`. The owner's command authorizes the action.
+The frozen product specification is
 `telegram-mcp-v0.1.10-final-engineering-spec.md`
 (SHA-256 `36b67f488415f2ab1c44b8d906de7f192fbe0dc562a2aeac76938b24c4a61b0a`);
 it controls wherever anything else is silent.
 
-**Where the work stands:** Phases 1–3 are complete and qualified (synthetic
+**Implementation history.** Phases 1–3 are complete and qualified (synthetic
 protocol, privileged runtime and consent, disclosure receipts, budgets, audit
 chain and anchor). **Phase 4a is complete:** `telegram_list_projects` and
 `telegram_resolve_project` succeed for real through the authenticated
@@ -99,17 +98,31 @@ request or frame (32 KiB raw per chunk, slice or inline file). Exit: `tests/secu
 - **Exit test:** `tests/security/test_relay_exit.py`.
 **Instagram, proposed A49** (branch `comms-instagram-spec`; spec `docs/instagram-spec-v0.6.md`; plan `docs/superpowers/plans/2026-10-04-comms-instagram.md`; not adopted until ruling R-IG0):
 - **The actor.** `instagram`, one per account (`iga_`), over `graph.instagram.com` pinned in `transports/instagram/http.py`. Accounts live in `comms.json` (`instagram.accounts`: label, `writes`, `dms`) and in three tables of their own (schema v10; v11 lets the ledger record a Story, R-IG10); tokens are `meta-ig-access-token.<alias>`, added at the hidden prompt with `comms transport instagram account add`.
-- **The tools.** 24 `comms_instagram_*` tools (16 reads, 8 writes; 154 in the catalog; Story reads R-IG11). Every id is a ref (`igk_`, `igm_`, `igc_`, `igp_`); captions, comments and DMs only in `untrusted_text`. Publishing (posts, Reels, carousels and Stories) is three single-effect CREATEs on the `igk_` ledger (the 400-a-day budget); four tools carry `requires_user_interaction`.
-- **Evidence:** rulings R-IG1 to R-IG11 in `docs/verification/comms-v0.3-rulings.md`; live gates GI-1 to GI-8 in `docs/runbooks/live-acceptance-instagram.md` (owner-run).
+- **The tools.** 27 `comms_instagram_*` tools (17 reads, 10 writes; 175 in the full catalog; Story reads R-IG11; container status, comment and private reply R-CAT1). Every id is a ref (`igk_`, `igm_`, `igc_`, `igp_`); captions, comments and DMs only in `untrusted_text`. Publishing (posts, Reels, carousels and Stories) is three single-effect CREATEs on the `igk_` ledger (the 400-a-day budget); six tools carry `requires_user_interaction`. Every caption, comment and DM is laid out by `transports/instagram/layout.py` (R-IG12). The daemon refreshes a token near expiry; an expired one needs `account reauth <alias>`.
+- **Evidence:** rulings R-IG1 to R-IG12 and R-CAT1 in `docs/verification/comms-v0.3-rulings.md`; live gates GI-1 to GI-8 in `docs/runbooks/live-acceptance-instagram.md` (owner-run).
 - **Exit test:** `tests/security/test_instagram_exit.py`.
+**Pinterest, proposed A50** (branch `comms-pinterest`; spec `docs/pinterest-spec-v0.1.md`; plan `docs/superpowers/plans/2026-11-02-comms-pinterest.md`; not adopted until ruling R-PN0):
+- **The actor.** `pinterest`, one per account (`pna_`), over Pinterest REST API v5 pinned in `transports/pinterest/http.py` (`api.pinterest.com`, or the sandbox host for an account marked `sandbox`). Accounts live in `comms.json` (`pinterest`: `app_id`, `redirect_uri`, `daily_pin_budget`, `accounts` with label, `writes`, `sandbox`) and in four tables of their own (schema v12). OAuth: `comms credential set pinterest-app-secret`, `comms transport pinterest auth-url <alias>`, then the entire redirect URL at the hidden prompt within 15 minutes with `comms transport pinterest account add <alias>` or `account reauth <alias>`; two staged secrets per account (`pinterest-access-token.<alias>`, 30 days; `pinterest-refresh-token.<alias>`, 60 days, `comms transport pinterest token refresh --due` every six hours while running).
+- **The tools.** 18 `comms_pinterest_*` tools (13 reads, 5 writes; 175 in the catalog). Every id is a ref (`pnb_`, `pnp_`, `pnv_`); titles, descriptions and board names only under `untrusted` or `untrusted_text`. A Pin is one CREATE on the `pnp_` ledger (the rolling 24-hour budget counts unknown outcomes, default 50); a video is one upload of a staged `upl_` (16 MiB) to Pinterest's signed URL under `amazonaws.com`, then a Pin once `media_status` is `succeeded`. Three tools carry `requires_user_interaction`. Pinterest's Trial access shows API-created Pins only to their creator; Standard access needs Pinterest's review.
+- **Evidence:** rulings R-PN1 to R-PN4 in `docs/verification/comms-v0.3-rulings.md`; live gates GP-1 to GP-7 in `docs/runbooks/live-acceptance-pinterest.md` (owner-run).
+- **Exit test:** `tests/security/test_pinterest_exit.py`.
+**Instagram and Telegram audit** (branch `comms-audit-fixes`, 2026-12-25; rulings R-TG5 to R-TG7, R-IG12, R-CAT1):
+- **Threads.** Tool calls run on `runtime/lanes.py`; one `Turn` (`core/turn.py`) guards `comms.db` and is given up only inside `provider_io` (`transports/net.py`). New provider calls must go through it.
+- **The Telethon adapter** is `telethon_adapter.py` (session, client, sends) plus `mtproto_rpcs.py`, `mtproto_admin.py`, `mtproto_views.py` and `mtproto_refusals.py`; no other module imports Telethon.
+- **Queued work** checks for a stopped worker generation and, for effects, the audit latch after acquiring its turn. A delivery records the result of a started attempt and checks the latch before revalidating the next job (R-TG8).
+- **Live evidence** from earlier versions does not cover the December options, tools or concurrency changes.
 **Renamed to `comms-mcp`** (2026-10-05): the GitHub repository and the Python distribution
 (`pyproject.toml`, `uv.lock`). Everything frozen keeps its name: the `telegram-mcp` console script,
 the Keychain service, `/private/var/run/telegram-mcp`, logger names and every wire. The public
 pages moved to `https://raoof128.github.io/comms-mcp/`, so W-Vault's Privacy Policy and data
 deletion URLs in the Meta app settings must point there.
-**Live** (under the owner's user; see Host state): the relay was deployed on 2026-09-27 and a
-Meta test webhook went through it to the archive; the Telegram bot and user account have been
-logged in since 2026-09-28 and were driven live (rulings R-TG1 to R-TG4). Instagram went live on 2026-10-05 on two accounts (`main` <owner-account>; `mqps` <second-account>, writes on, DMs off); live gates in `docs/verification/live-acceptance/2026-10-05-instagram.md`; comms is registered in Claude Code (user scope) and Codex. Next: D39-B, the owner-run live acceptance records.
+**Live history.** A Meta webhook reached the archive via the relay on 27 September 2026.
+Telegram bot and user tests followed on 28 September (R-TG1 to R-TG4). The
+[October Instagram run](docs/verification/live-acceptance/2026-10-05-instagram.md)
+covers some GI cases. The [December checks](docs/verification/comms-v0.3.md#verification-on-26-december-2026)
+used scripted providers and verified the local MCP catalog. D39-B and the remaining
+owner checks are open. The live conformance adapters currently report `NOT_CONFIGURED`
+even with account descriptions. A skipped case gives no live evidence.
 
 ## Non-negotiables
 
@@ -135,16 +148,16 @@ logged in since 2026-09-28 and were driven live (rulings R-TG1 to R-TG4). Instag
 
 ```bash
 uv sync --locked
+(cd relay && npm ci && npm run check)            # types, tsc and 15 Vitest tests in workerd
 uv run python scripts/extract_contracts.py --check
-uv run pytest -q                                  # 5919 passed, 4 skipped
-uv run python scripts/e2e_smoke.py                # 118 checks, end to end (44 against a real daemon; every tool swept; the relay under wrangler dev)
+uv run pytest -q                                  # 6,354 collected, four opt-in skips on the development host
+uv run python scripts/e2e_smoke.py                # 127 checks, end to end (53 against a real daemon; every tool swept; the relay under wrangler dev)
 uv run pytest tests/formal -q -s                  # 57 passed: 544 states/22 assertions; campaign 96,528/11; operations 4,728
 uv run ruff check src tests scripts
 uv run ruff format --check src tests scripts
 uv run mypy src/comms src/telegram_mcp
 uv build
 (cd transports/whatsapp && ../../.venv/bin/python -m pytest -p no:randomly -p no:cacheprovider)  # WhatsVault: 450 passed
-(cd relay && npm ci && npm run check)            # the relay Worker: wrangler types, tsc, 15 Vitest tests in workerd
 ```
 
 Host-touching tests are opt-in and never run by default:
@@ -187,6 +200,7 @@ CLI forwarder.
 | Operator commands (repo root) | `src/comms/runtime/operator/` |
 | `comms` CLI (repo root) | `src/comms/cli.py`, `src/comms/cli_commands/` |
 | Instagram actor, proposed A49 (repo root): Graph client, accounts, ledger, publishing, classifier | `src/comms/transports/instagram/`; service `src/comms/runtime/instagram.py`; operator `src/comms/runtime/operator/instagram.py` |
+| Pinterest actor, proposed A50 (repo root): v5 client and OAuth exchange, the video upload, accounts, ledgers, publishing, classifier | `src/comms/transports/pinterest/`; service `src/comms/runtime/pinterest.py`; operator `src/comms/runtime/operator/pinterest.py`; metric tables `src/comms/core/providers/pinterest_analytics.py` |
 | Evidence, gates, deviations | `docs/verification/` |
 
 ## Frozen wires — changing these breaks both halves
@@ -232,6 +246,7 @@ print their plan with `--dry-run`.
 
 The live runtime runs under the owner's own user instead: state in
 `~/Library/Application Support/comms/state`, the runtime directory beside it in `…/comms/run`,
-and the daemon on `local_port` 8866 (8766 and 8767 stay free for the gate's host probes). Nothing
-restarts the daemon yet, so check it is listening before live work, and stop it before the full
+and the daemon on `local_port` 8866 (8766 and 8767 stay free for the gate's host probes). The
+daemon is started when it is needed, never at login (the owner's choice, 2026-12-25; `scripts/install_launch_agent.sh` exists
+and is not installed), so check it is listening before live work, and stop it before the full
 gate. The WhatsApp relay is `https://comms-relay.<account>.workers.dev`.

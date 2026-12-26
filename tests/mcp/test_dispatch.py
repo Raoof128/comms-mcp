@@ -5,7 +5,7 @@ import pytest
 from comms.core import refs
 from comms.core.errors import CommsError
 from comms.mcp.catalog import TOOL_CATALOG
-from comms.mcp.dispatch import AuthenticatedClient, Dispatcher
+from comms.mcp.dispatch import AuthenticatedClient, Dispatcher, next_actions
 from comms.services.registry import ServiceRegistry
 
 CLIENT = AuthenticatedClient(client_ref="cli_" + "a" * 26, auth_kind="cml1")
@@ -130,6 +130,25 @@ def test_next_actions_follow_the_outcome(outcome, code, suggested):
     structured = dispatcher.call(CLIENT, "comms_group_member_add", arguments).structured
     assert suggested in [a["tool"] for a in structured["next_actions"]]
     assert all(a["tool"] in {s.name for s in TOOL_CATALOG} for a in structured["next_actions"])
+
+
+@pytest.mark.parametrize(
+    ("outcome", "code", "suggested"),
+    [
+        ("FAILED", "CONTAINER_NOT_READY", True),
+        ("OUTCOME_UNKNOWN", None, True),
+        ("FAILED", "NOT_AUTHORIZED", False),
+        ("SUCCEEDED", None, False),
+    ],
+)
+def test_an_unfinished_publish_suggests_its_container_status(outcome, code, suggested):
+    spec = next(s for s in TOOL_CATALOG if s.name == "comms_instagram_publish")
+    arguments = {"account": "main", "container": "igk_" + "a" * 26, "request_id": "req_x"}
+    actions = next_actions(spec, arguments, {"result": outcome, "code": code})
+    expected = {"account": "main", "container": arguments["container"]}
+    assert [(a["tool"], a["arguments"]) for a in actions] == (
+        [("comms_instagram_container_status", expected)] if suggested else []
+    )
 
 
 def test_a_page_with_more_suggests_its_next_page():

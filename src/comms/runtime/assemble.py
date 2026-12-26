@@ -18,10 +18,12 @@ from comms.core.backup import age
 from comms.core.backup.export_import import StagedImports
 from comms.core.backup.transfer import TransferRegistry
 from comms.core.keys.slots import load_active
+from comms.mcp.dispatch import Runner
 from comms.runtime.adapters import Adapters, RelayKeys
 from comms.runtime.comms_runtime import CommsRuntime, RemoteConfig, build_comms_runtime
 from comms.runtime.operator import LegacySide
 from comms.runtime.operator.instagram import InstagramOperator
+from comms.runtime.operator.pinterest import PinterestOperator
 from comms.runtime.proofs import build_proofs
 from comms.runtime.settings import DaemonSettings
 from comms.runtime.state import CommsState
@@ -93,10 +95,14 @@ def assemble_runtime(
     legacy: LegacySide | None = None,
     reload: Callable[[], dict[str, Any]] | None = None,
     proofs: Mapping[str, Callable[[bytes], None]] | None = None,
+    run: Runner | None = None,
 ) -> Assembled:
     adapters = adapters_factory(state, settings)
     instagram = InstagramOperator(  # proposed A49: the adapters' Graph transport (None: network)
         state.conn, settings.adapter.instagram, transport=adapters.instagram_transport
+    )
+    pinterest = PinterestOperator(  # proposed A50: the same seam for the Pinterest hosts
+        state.conn, settings.adapter.pinterest, transport=adapters.pinterest_transport
     )
     remote = None
     if settings.remote is not None:
@@ -116,6 +122,7 @@ def assemble_runtime(
         local_port=settings.local_port,
         remote=remote,
         legacy=legacy,
+        run=run,
         operator_fields={
             "secrets": state.secrets,
             "proofs": proofs
@@ -123,8 +130,10 @@ def assemble_runtime(
             else {
                 **build_proofs(phone_number_id=settings.adapter.meta_phone_number_id),
                 **instagram.proofs(),  # proposed A49
+                **pinterest.proofs(),  # proposed A50
             },
             "instagram": instagram,
+            "pinterest": pinterest,
             "reload": reload,
             "transfers": TransferRegistry(),
             "staged": StagedImports(),

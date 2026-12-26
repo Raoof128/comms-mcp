@@ -2,12 +2,14 @@
 registry, so the CLI and MCP share one path."""
 
 import os
+from dataclasses import replace
 
 import pytest
 
 from comms.core import refs
 from comms.core.delivery.commitment import commit_context
 from comms.core.keys import rotate as rot
+from comms.core.providers.protocols import ContextPage
 from comms.mcp.catalog import TOOL_CATALOG
 from comms.mcp.dispatch import AuthenticatedClient, Dispatcher
 from comms.runtime import facades
@@ -128,6 +130,91 @@ def test_context_pages_through_client_bound_cursors(world):
     other = AuthenticatedClient(client_ref="cli_" + "b" * 26, auth_kind="cml1")
     stolen = world["dispatcher"].call(other, "comms_context_page", {"cursor": token})
     assert stolen.error_code == "STALE_HANDLE"  # a cursor is bound to its client
+
+
+def _refs(result):
+    assert result.error_code is None, result.error_code
+    return [i["message_ref"] for i in result.structured["items"]]
+
+
+def test_a_member_list_cursor_reaches_the_next_page(world):
+    """The cursor was accepted and dropped: every page was page one, for ever."""
+    first = _call(world, "comms_group_members_list", {"group": world["grp"]})
+    token = first.structured["next_cursor"]
+    again = {"group": world["grp"], "cursor": token}
+    second = _call(world, "comms_group_members_list", again)
+    paged = _call(world, "comms_context_page", {"cursor": token})
+    assert set(_refs(first)).isdisjoint(_refs(second)) and _refs(second) == _refs(paged)
+
+
+class _CutAdmins(Source):
+    """A source whose page budget leaves one admin for the next page."""
+
+    def read(self, query):
+        page = super().read(query)
+        if query.kind != "admins":
+            return page
+        given = int(query.args.get("cursor", 0))
+        role = ("creator", "admin")[given]
+        return ContextPage(({**page.items[0], "role": role},), page.provenance,
+                           "1" if given == 0 else None)  # fmt: skip
+
+
+def test_an_admin_list_that_was_cut_reaches_its_next_page(world):
+    """The cursor was dropped: a list cut by the page budget looked complete."""
+    world["dispatcher"] = _dispatcher(world, {"telegram_user": _CutAdmins()},
+                                      actors=("telegram_user",))  # fmt: skip
+    first = _call(world, "comms_group_admins_list", {"group": world["grp"]})
+    assert [i["role"] for i in first.structured["items"]] == ["creator"]
+    token = first.structured["next_cursor"]
+    assert token.startswith("cur_")
+    second = _call(world, "comms_context_page", {"cursor": token})
+    assert second.error_code is None and second.structured["next_cursor"] is None
+    assert [i["role"] for i in second.structured["items"]] == ["admin"]
+
+
+class _CutWindow(Source):
+    """A source that left the far ends of a window out."""
+
+    def read(self, query):
+        return replace(super().read(query), truncated=query.kind == "around")
+
+
+@pytest.mark.parametrize("tool", ["comms_context_around_message", "comms_message_context"])
+@pytest.mark.parametrize("source", [Source, _CutWindow])
+def test_a_window_says_whether_it_was_cut(world, tool, source):
+    world["dispatcher"] = _dispatcher(world, {"telegram_user": source()}, actors=("telegram_user",))
+    recent = _call(world, "comms_context_recent", {"group": world["grp"]})
+    message = {"group": world["grp"], "message": recent.structured["items"][0]["message_ref"]}
+    window = _call(world, tool, message)
+    assert window.error_code is None
+    assert window.structured["truncated"] is (source is _CutWindow)
+    one = _call(world, "comms_message_get", message)  # one message has no far end
+    assert one.error_code is None and "truncated" not in one.structured
+
+
+def test_recent_and_thread_take_their_cursor_back(world):
+    query = {"group": world["grp"], "limit": 3}
+    first = _call(world, "comms_context_recent", query)
+    token = first.structured["next_cursor"]
+    second = _call(world, "comms_context_recent", {**query, "cursor": token})
+    assert set(_refs(first)).isdisjoint(_refs(second))
+    other_size = {**query, "limit": 5, "cursor": token}
+    assert _call(world, "comms_context_recent", other_size).error_code == "STALE_HANDLE"
+    wrong_kind = {"group": world["grp"], "cursor": token}
+    assert _call(world, "comms_group_members_list", wrong_kind).error_code == "STALE_HANDLE"
+    thread = _call(world, "comms_context_thread", {**query, "message": _refs(first)[0]})
+    rest = _call(world, "comms_context_page", {"cursor": thread.structured["next_cursor"]})
+    assert set(_refs(thread)).isdisjoint(_refs(rest))
+
+
+def test_a_cut_part_of_the_group_context_can_be_resumed(world):
+    got = _call(world, "comms_context_get",
+                {"group": world["grp"], "include": ["messages", "members"], "message_limit": 3})  # fmt: skip
+    assert got.error_code is None
+    for part in ("messages", "members"):
+        token = got.structured[part]["next_cursor"]
+        assert _call(world, "comms_context_page", {"cursor": token}).error_code is None
 
 
 def test_capability_and_identity(world):

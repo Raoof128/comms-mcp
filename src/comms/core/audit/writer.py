@@ -156,7 +156,9 @@ class AuditWriter:
 
     @contextmanager
     def transaction(self) -> Iterator[AuditTx]:
-        with append_guard(COMMS):
+        # The connection's turn first, then the guard: the other order could deadlock with a
+        # thread that already holds the turn (R-TG6).
+        with self.conn.turn.held(), append_guard(COMMS):
             now = timeutil.utc(self._clock())
             key = self._keys.current()
             committed: dict[str, Any] | None = None
@@ -172,7 +174,7 @@ class AuditWriter:
 
     def refresh_anchor(self) -> None:
         """Re-anchor to the committed head (a resumed cutover after a crash before its refresh)."""
-        with append_guard(COMMS):
+        with self.conn.turn.held(), append_guard(COMMS):
             committed = head(self.conn, COMMS)
             if committed is None:
                 raise ValueError("cannot anchor an empty comms chain")

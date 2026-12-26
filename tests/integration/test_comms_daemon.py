@@ -63,6 +63,7 @@ class Daemon:
                 if (self.run / "admin.sock").exists() and self._listening():
                     return
                 time.sleep(0.05)
+            self.proc.kill()  # never left running when its start was too slow
             raise AssertionError(f"daemon did not start: {self.proc.communicate(timeout=5)[1]}")
 
     def _listening(self):

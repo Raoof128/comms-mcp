@@ -7,7 +7,9 @@ A bot sees only what Telegram gives it now and what this installation retained a
 search and member enumeration are ``PROVIDER_UNSUPPORTED`` and
 never reach Telegram: the bot never presents local retention as full history. Every item
 carries its ``source`` and ``observed_at`` (P §21); provider text sits under ``untrusted``
-(A32). A failed live lookup refuses the whole read rather than returning part of it.
+(A32). A failed live lookup refuses the whole read rather than returning part of it, except in
+``info``: an administrator list or member count Telegram refuses is null. Retained pages are held
+to the §13.2 caps; a cut page resumes at the first row left out.
 """
 
 from __future__ import annotations
@@ -22,12 +24,24 @@ from comms.core.delivery.transport import ResultKind
 from comms.core.providers.protocols import ContextPage, ContextQuery, ContextRefused
 from comms.transports.telegram.args import CHAT_PERMISSIONS, positive_int, take
 from comms.transports.telegram.bot.classify import LookupFailed, lookup
-from comms.transports.telegram.bot.http import BotApi
+from comms.transports.telegram.bot.http import BotApi, BotTransportError
+from comms.transports.telegram.page_bounds import NAME_MAX, TEXT_MAX, PageBudget, centred, clamp
 
 __all__ = ["BotContext"]
 
 ACTOR = "telegram_bot"
 MAX_LIMIT = 100
+# ``animation`` first: Telegram also sets ``document`` on one.
+_MEDIA_KINDS = (
+    "animation",
+    "photo",
+    "video",
+    "video_note",
+    "voice",
+    "audio",
+    "sticker",
+    "document",
+)
 
 
 _LOOKUP_CODES = {ResultKind.FAILED_PERMANENT: "NOT_AUTHORIZED"}
@@ -76,31 +90,22 @@ class BotContext:
         raise ContextRefused("PROVIDER_UNSUPPORTED")
 
     def _info(self, chat_id: int) -> ContextPage:
-        try:
-            chat = lookup(self._api, "getChat", {"chat_id": chat_id})
-            admins = lookup(self._api, "getChatAdministrators", {"chat_id": chat_id})
-            count = lookup(self._api, "getChatMemberCount", {"chat_id": chat_id})
-        except LookupFailed as failed:
-            raise ContextRefused(_LOOKUP_CODES.get(failed.kind, "UNAVAILABLE")) from None
-        if not isinstance(chat, dict) or not isinstance(admins, list) or type(count) is not int:
+        chat = self._lookup("getChat", {"chat_id": chat_id})
+        admins = self._optional("getChatAdministrators", {"chat_id": chat_id})
+        count = self._optional("getChatMemberCount", {"chat_id": chat_id})
+        if (
+            not isinstance(chat, dict)
+            or not (admins is None or isinstance(admins, list))
+            or not (count is None or type(count) is int)
+        ):
             raise ContextRefused("UNAVAILABLE")
         stamp = {"source": "telegram_live", "observed_at": timeutil.iso(self._clock())}
         title = chat.get("title") or chat.get("first_name")
-        items: list[Mapping[str, Any]] = [
-            {
-                **stamp,
-                "item": "chat",
-                "chat_id": chat_id,
-                "type": chat.get("type"),
-                "is_forum": chat.get("is_forum") is True,
-                "member_count": count,
-                "untrusted": {"title": title} if isinstance(title, str) else {},
-            }
-        ]
-        for admin in admins:
+        listed: list[Mapping[str, Any]] = []
+        for admin in admins or []:
             user = admin.get("user") if isinstance(admin, dict) else None
             if isinstance(user, dict) and type(user.get("id")) is int:
-                items.append(
+                listed.append(
                     {
                         **stamp,
                         "item": "admin",
@@ -110,7 +115,31 @@ class BotContext:
                         "untrusted": {"name": user.get("first_name")},
                     }
                 )
-        return ContextPage(tuple(items), "telegram_live")
+        head = {
+            **stamp,
+            "item": "chat",
+            "chat_id": chat_id,
+            "type": chat.get("type"),
+            "is_forum": chat.get("is_forum") is True,
+            "member_count": count,
+            "admin_count": None if admins is None else len(listed),
+            "untrusted": {"title": title} if isinstance(title, str) else {},
+        }
+        return ContextPage((head, *listed), "telegram_live")
+
+    def _optional(self, method: str, params: Mapping[str, Any]) -> Any:
+        """A secondary lookup: None when Telegram refuses it (400 or 403, as a private chat
+        refuses a list it has not got); any other failure refuses the read."""
+        try:
+            answer = self._api.call(method, dict(params))
+        except BotTransportError:
+            raise ContextRefused("UNAVAILABLE") from None
+        envelope = answer.envelope or {}
+        if envelope.get("ok") is False and envelope.get("error_code") in (400, 403):
+            return None
+        if answer.http_status != 200 or envelope.get("ok") is not True or "result" not in envelope:
+            raise ContextRefused("UNAVAILABLE")
+        return envelope["result"]
 
     def _admins(self, chat_id: int) -> ContextPage:
         admins = self._lookup("getChatAdministrators", {"chat_id": chat_id, "return_bots": True})
@@ -173,8 +202,9 @@ class BotContext:
             " AND update_id <= ? AND kind <> 'chat_join_request' ORDER BY update_id DESC LIMIT ?",
             (chat_id, anchor[0], before + 1),
         ).fetchall()
-        rows = [*reversed(newer), *older]
-        return ContextPage(tuple(_local_item(*row) for row in rows), "telegram_local")
+        sides = [[_local_item(*row) for row in side] for side in (older, newer)]
+        items, cut = centred(_budget(), *sides)
+        return ContextPage(items, "telegram_local", truncated=cut)
 
     def _recent(
         self,
@@ -195,9 +225,16 @@ class BotContext:
             " AND (? IS NULL OR update_id < ?) ORDER BY update_id DESC LIMIT ?",
             (chat_id, sender, sender, kind, kind, before, before, limit + 1),
         ).fetchall()
-        items = tuple(_local_item(*row) for row in rows[:limit])
-        next_cursor = str(rows[limit - 1][0]) if len(rows) > limit else None
-        return ContextPage(items, "telegram_local", next_cursor)
+        budget = _budget()
+        items: list[Mapping[str, Any]] = []
+        for row in rows[:limit]:
+            item = _local_item(*row)
+            if not budget.take(item):
+                break
+            items.append(item)
+        more = items and len(rows) > len(items)
+        next_cursor = str(items[-1]["update_id"]) if more else None
+        return ContextPage(tuple(items), "telegram_local", next_cursor)
 
 
 # Bot API ChatMember.status → (role, status), as the user actor reports them (G6).
@@ -235,23 +272,43 @@ def _cursor(value: object) -> bool:
     )
 
 
+def _budget() -> PageBudget:
+    return PageBudget({"items": [], "provenance": "telegram_local", "next_cursor": "9" * 20})
+
+
+def _int(value: object) -> int | None:
+    return value if type(value) is int else None
+
+
 def _local_item(update_id: int, kind: str, payload: str, received_at: str) -> Mapping[str, Any]:
     body = json.loads(payload).get(kind)
     body = body if isinstance(body, dict) else {}
     sender = body.get("from")
     sender = sender if isinstance(sender, dict) else {}
-    text = body.get("text") if isinstance(body.get("text"), str) else body.get("caption")
-    return {
+    reply = body.get("reply_to_message")
+    said = body.get("text") if isinstance(body.get("text"), str) else body.get("caption")
+    said, cut = clamp(said if isinstance(said, str) else None, TEXT_MAX)
+    media_kind = next((k for k in _MEDIA_KINDS if k in body), None)
+    item = {
         "source": "telegram_local",
         "observed_at": received_at,
         "update_id": update_id,
         "kind": kind,
-        "message_id": body.get("message_id"),
-        "date": body.get("date"),
-        "from_id": sender.get("id"),
-        "untrusted": {"text": text} if isinstance(text, str) else _name(kind, sender),
+        "message_id": _int(body.get("message_id")),
+        "date": _int(body.get("date")),
+        "from_id": _int(sender.get("id")),
+        "reply_to_id": _int(reply.get("message_id")) if isinstance(reply, dict) else None,
+        "has_media": media_kind is not None,
+        "media_kind": media_kind,
+        "edited": "edit_date" in body or kind.startswith("edited_"),
+        "untrusted": {"text": said} if said is not None else _name(kind, sender),
         **_media(body),
     }
+    if "media_group_id" in body:
+        item["album"] = True
+    if cut:
+        item["truncated"] = True
+    return item
 
 
 def _unique(value: object) -> bool:
@@ -293,4 +350,6 @@ def _media(body: Mapping[str, Any]) -> dict[str, Any]:
 def _name(kind: str, sender: Mapping[str, Any]) -> dict[str, Any]:
     """A join request carries no text; its requester's name is its untrusted content (G6)."""
     name = sender.get("first_name")
-    return {"name": name} if kind == "chat_join_request" and isinstance(name, str) else {}
+    if kind != "chat_join_request" or not isinstance(name, str):
+        return {}
+    return {"name": clamp(name, NAME_MAX)[0]}

@@ -63,6 +63,7 @@ def results(tmp_path_factory):
     )
     page = engine.recent(grp, bot, limit=2)
     page = {**page, "next_cursor": None}
+    window = engine.around_message(grp, bot, 999, before=1, after=1)
     sent = service.send(CTX, grp, both, "Salaam", req())
     archive = ContextEngine(
         conn,
@@ -80,7 +81,7 @@ def results(tmp_path_factory):
             "requests": 1,
             "groups": 1,
         },
-        "comms_message_context": page,
+        "comms_message_context": {**window, "next_cursor": None},
         "comms_message_send": sent,
         "comms_message_reply": service.send(CTX, grp, both, "Merci", req(), reply_to=message),
         "comms_message_edit": service.edit(CTX, grp, both, message, "Salaam!", req()),

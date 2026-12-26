@@ -1,36 +1,43 @@
-# comms: a Telegram and WhatsApp MCP gateway for one owner
+# comms-mcp
 
-> **Repository and package: `comms-mcp`** (renamed from `telegram-mcp` on 2026-10-05). The
-> legacy `telegram-mcp` command, the Keychain service, the runtime paths and the logger names keep
-> their old names on purpose: they are frozen identifiers on the owner's machine.
+One MCP server gives an assistant access to Telegram, WhatsApp, Instagram and Pinterest
+on the owner's Mac. The **175 tools** include 130 shared, Telegram and WhatsApp tools,
+27 Instagram tools and 18 Pinterest tools. The catalog stays the same regardless of
+which services you configure. Each tool checks the account when you call it.
 
-comms lets an AI assistant (Claude Code, Codex, ChatGPT) read and act on one person's Telegram
-and WhatsApp through a single MCP server, with every write audited. It runs on the owner's Mac.
+The repository and package were renamed from `telegram-mcp` on 5 October 2026. The legacy
+command, Keychain service, runtime paths and logger names keep their original names.
 
-- **Telegram:** a bot (Bot API) and the owner's own account (MTProto, through Telethon).
-- **WhatsApp:** the Cloud API for sending. Meta's webhooks reach the Mac through a Cloudflare
-  Worker relay that holds them encrypted while the Mac is off (`relay/`).
-- **Instagram (proposed amendment A49):** one or more professional accounts through
-  the Instagram API with Instagram Login: posts, insights, comments and DMs to read; publishing
-  posts, Reels, carousels and Stories, reading your live Stories and their insights, comment moderation, and DM replies inside Meta's 24-hour
-  window to write. Design and history:
-  [`Raoof128/Instagram-MCP`](https://github.com/Raoof128/Instagram-MCP); specification:
-  `docs/instagram-spec-v0.6.md`.
-- **One MCP catalog of 130 tools** (154 with the 24 Instagram tools): messages, media, groups
-  and their admin, a directory of people, locations and audiences, campaigns, context reads, and
-  account status.
-- **Authority:** an owner command is the authorization (comms spec v0.3, `owner_full_admin`).
-  The MCP host's own permission prompts are the only confirmation layer. Every consequential
-  write goes on a signed, anchored audit chain, and a repeated `request_id` never repeats an
-  effect.
+## What you can do
 
-**Status.** Comms v0.3 is built and gated: the suite, the end-to-end smoke against a real
-daemon and the bounded formal models all pass (see `CLAUDE.md`, Verify). Since 2026-09-27 it
-runs live on the owner's Mac, under the owner's user: the bot and the user account are logged
-in, and the relay is deployed. Owner-run live acceptance (D39-B) is still open, and there is no
-production claim until Gates A–R pass for the exact artifact. The Instagram actor is implemented
-and gated against a scripted Graph API; its live gates (GI-1 to GI-8) are still to run, and it is
-adopted only by ruling R-IG0.
+- **Telegram** supports a bot and a user account. Send text or media to a forum topic,
+  format text, control link previews and send silently. The CLI can stage a file with
+  `comms media stage <path>`. Use the returned `upl_` reference from the same client
+  within five minutes.
+- **WhatsApp** uses the Cloud API for sending. A Cloudflare Worker holds incoming
+  webhooks encrypted while the Mac is offline. See the [relay guide](docs/runbooks/whatsapp-relay.md).
+- **Instagram** supports professional accounts. Read posts, Stories, comments, messages and
+  insights. Preview caption spacing, check container status, publish posts, Reels, carousels
+  and Stories, moderate comments and reply to messages. The [proposal](docs/instagram-spec-v0.6.md)
+  builds on [Instagram-MCP](https://github.com/Raoof128/Instagram-MCP).
+- **Pinterest** supports business accounts through the v5 API. Read boards, Pins and analytics,
+  create boards, preview and publish image, carousel and video Pins, and edit or delete Pins.
+  A create with an uncertain outcome counts toward the rolling 24-hour budget. Under Trial
+  access, only the creator can see API-created Pins. See the [proposal](docs/pinterest-spec-v0.1.md).
+
+An owner command authorizes an action under `owner_full_admin`. The MCP host controls
+permission prompts. Consequential writes go on a signed audit chain. Replaying a request
+with the same `request_id` returns its recorded outcome. If an audit check fails, the daemon
+records work already underway and leaves pending deliveries for [recovery](docs/runbooks/audit-degraded.md).
+
+## Verification status
+
+The [26 December verification](docs/verification/comms-v0.3.md#verification-on-26-december-2026)
+covers all 175 tools through a local daemon with scripted providers. The
+[October Instagram record](docs/verification/live-acceptance/2026-10-05-instagram.md)
+contains partial live evidence. Owner acceptance (D39-B), the remaining Instagram cases,
+Pinterest GP-1 through GP-7 and formal adoption of A49 and A50 (R-IG0 and R-PN0) remain open.
+Production readiness requires Gates A–R for the exact artifact.
 
 ## Requirements
 
@@ -44,30 +51,31 @@ adopted only by ruling R-IG0.
 uv sync --locked
 ```
 
-Then follow `docs/runbooks/install.md`, in order:
-1. provision the keys (`comms keys provision`);
-2. start the daemon (`comms daemon`);
-3. run the one-time cutover (`comms cutover run`);
-4. add provider credentials;
-5. log in to Telegram;
-6. add each MCP client with `comms client add`.
+Follow the [installation guide](docs/runbooks/install.md) to provision keys, start the
+daemon, complete the one-time cutover, configure accounts and connect a client.
+Run `uv run comms doctor` for a read-only check. Enter credentials and the full Pinterest
+redirect URL at the hidden prompts. See [token renewal and recovery](docs/runbooks/provider-credential-rotation.md)
+if a token has expired.
 
-`comms doctor` checks the result read-only, and `comms --help` lists every command.
-
-Connecting a client: `docs/runbooks/clients-claude-code.md`, `clients-codex.md` and
-`clients-chatgpt.md`. The WhatsApp relay: `docs/runbooks/whatsapp-relay.md`. Instagram accounts:
-`docs/runbooks/install.md` (adding an account) and `docs/runbooks/live-acceptance-instagram.md`.
+Client guides cover [Claude Code](docs/runbooks/clients-claude-code.md),
+[Codex](docs/runbooks/clients-codex.md) and [ChatGPT](docs/runbooks/clients-chatgpt.md).
+The [Instagram](docs/runbooks/live-acceptance-instagram.md) and
+[Pinterest](docs/runbooks/live-acceptance-pinterest.md) runbooks describe owner-run checks.
 
 ## Verify
 
-The full gate is listed in `CLAUDE.md` under Verify. At minimum:
+Stop any running comms daemon before the local checks. The smoke test starts its own
+daemon and runs the relay under Wrangler. Use Node.js 24 for the relay tests.
 
 ```bash
+(cd relay && npm ci && npm run check)
 uv run pytest -q
-uv run python scripts/e2e_smoke.py     # drives the installed CLI and a real daemon end to end
-uv run pytest tests/formal -q -s       # the bounded formal models
-(cd relay && npm ci && npm run check)  # the relay Worker in workerd
+uv run python scripts/e2e_smoke.py
+uv run pytest tests/formal -q -s
 ```
+
+See [the complete verification checklist](CLAUDE.md#verify) for WhatsVault, contract,
+type, lint and build checks. Restart your on-demand daemon after testing.
 
 ## Layout
 
@@ -80,6 +88,7 @@ uv run pytest tests/formal -q -s       # the bounded formal models
 | `src/comms/transports/telegram/` | The Telegram bot and user adapters; the only Telethon importer |
 | `src/comms/transports/whatsapp/` | The WhatsApp Cloud API, webhooks and relay client |
 | `src/comms/transports/instagram/` | The Instagram actor (proposed A49): the pinned Graph client, accounts, the publishing ledger and the outcome table |
+| `src/comms/transports/pinterest/` | The Pinterest actor (proposed A50): the pinned v5 client and OAuth exchange, the one video upload, accounts, the Pin ledger and the status table |
 | `transports/whatsapp/` | WhatsVault, imported with its history (`docs/provenance/whatsvault.md`) |
 | `relay/` | The Cloudflare Worker relay (TypeScript) |
 | `formal/` | Bounded executable models of the safety rules (`formal/README.md`) |
@@ -90,7 +99,8 @@ uv run pytest tests/formal -q -s       # the bounded formal models
 
 - **Specifications:** `docs/comms-spec-v0.3.md` (current). It says which parts of
   `docs/comms-spec-v0.2.md` and the frozen `telegram-mcp-v0.1.10-final-engineering-spec.md`
-  still apply. The proposed Instagram amendment is `docs/instagram-spec-v0.6.md`.
+  still apply. The proposed Instagram amendment is `docs/instagram-spec-v0.6.md`; the proposed
+  Pinterest amendment is `docs/pinterest-spec-v0.1.md`.
 - **Evidence and rulings:** `docs/verification/` (`comms-v0.3.md`, `comms-v0.3-rulings.md`,
   `comms-relay.md`, the actor matrix and the Telegram RPC review).
 - **Runbooks:** `docs/runbooks/`.

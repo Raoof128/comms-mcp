@@ -130,7 +130,7 @@ async def run_daemon(
                 async def keep_connected(link: Any = session) -> None:
                     while True:
                         await asyncio.sleep(_RECONNECT_S)
-                        if not link.connected and not link.logged_out:
+                        if not link.link_up() and not link.logged_out:
                             await link.reconnect()
 
                 if config.comms:  # E10a: Telethon on its own thread; the adapters block on it

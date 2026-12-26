@@ -14,6 +14,14 @@ from comms.transports.telegram.telegram.service import TelegramReadService
 SRC = Path(__file__).resolve().parents[2] / "src" / "comms" / "transports" / "telegram"
 PACKAGE = "comms.transports.telegram"
 ADAPTER = SRC / "telegram" / "telethon_adapter.py"
+BUILDERS = SRC / "telegram" / "mtproto_admin.py"
+# The adapter and its pure parts (R-TG7): the closed set that may import Telethon.
+TELETHON_MODULES = {
+    ADAPTER,
+    BUILDERS,
+    SRC / "telegram" / "mtproto_refusals.py",
+    SRC / "telegram" / "mtproto_views.py",
+}
 COMPOSITION = SRC / "runtime" / "composition.py"
 # comms v0.3 A3: the retired MCP runtime, kept for retained tests; no production entry reaches it.
 LEGACY_COMPOSITION = SRC / "runtime" / "legacy_composition.py"
@@ -92,7 +100,7 @@ SANCTIONED = {
     (ADAPTER, "LogOutRequest"),
     # A47: the owner lifted one prohibition, for messages.readHistory under message.mark_read
     # (tests/transports/test_mark_read.py pins it to that one operation)
-    (ADAPTER, "ReadHistoryRequest"),
+    (BUILDERS, "ReadHistoryRequest"),
 }
 PROHIBITED = {
     "send_message",
@@ -130,6 +138,9 @@ PROHIBITED = {
 }
 CONCRETE_BACKENDS = {
     "comms.transports.telegram.telegram.metadata",
+    "comms.transports.telegram.telegram.mtproto_admin",
+    "comms.transports.telegram.telegram.mtproto_refusals",
+    "comms.transports.telegram.telegram.mtproto_views",
     "comms.transports.telegram.telegram.telethon_adapter",
     "comms.transports.telegram.telegram.reads",
 }
@@ -161,13 +172,21 @@ def _module_name(path: Path) -> str:
     return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
 
 
-def test_only_the_adapter_imports_telethon():
-    offenders = [
-        str(path)
+def test_only_the_adapter_and_its_parts_import_telethon():
+    importers = {
+        path
         for path, tree in _modules()
-        if path != ADAPTER and any(name.split(".")[0] == "telethon" for name in _imports(tree))
-    ]
-    assert offenders == []
+        if any(name.split(".")[0] == "telethon" for name in _imports(tree))
+    }
+    assert importers == TELETHON_MODULES
+
+
+def test_only_the_adapter_holds_a_client():
+    """The parts build and read; none of them can reach the network (R-TG7)."""
+    for path in TELETHON_MODULES - {ADAPTER}:
+        names = _qualified_references(ast.parse(path.read_text(encoding="utf-8")))
+        taken = {n for n in names if n.startswith("telethon") and "Client" in n}
+        assert not taken and "telethon.network" not in names, path
 
 
 def _aliases(tree: ast.AST) -> dict[str, str]:

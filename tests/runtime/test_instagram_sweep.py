@@ -46,6 +46,8 @@ def _routes():
         ("GET", f"/v25.0/{MEDIA}/comments"): {"data": [
             {"id": COMMENT, "text": "Nice", "username": "fan", "timestamp": STAMP}]},
         ("GET", f"/v25.0/{COMMENT}/replies"): {"data": []},
+        ("GET", f"/v25.0/{COMMENT}"): {"id": COMMENT, "timestamp": STAMP},
+        ("POST", f"/v25.0/{MEDIA}/comments"): {"id": "17800000000000778"},
         ("GET", f"/v25.0/{USER_ID}/tags"): {"data": [item]},
         ("GET", "/v25.0/me/conversations"): {"data": [
             {"id": THREAD, "participants": {"data": [{"id": IGSID, "username": "fan"}]}}]},
@@ -117,6 +119,7 @@ def test_every_instagram_tool_succeeds_end_to_end(world):
         for kind in ("carousel_image", "carousel_image")
     ]
     call("carousel_create", {"children": children})
+    call("container_status", {"container": container["container"]})
     call("publish", {"container": container["container"]})
     story = call("container_create", {"kind": "story_image", "url": image["url"]})["container"]
     account_id = world["adapters"].instagram.resolve("main", for_write=True).account_id
@@ -127,8 +130,10 @@ def test_every_instagram_tool_succeeds_end_to_end(world):
     shared = call("publish", {"container": story})  # R-IG10: a Story, published as any other
     assert shared["result"] == "SUCCEEDED" and shared["media"].startswith("igm_")
     call("comment_reply", {"comment": comment, "text": "Thanks!"})
+    call("comment_create", {"media": media, "text": "Hello all"})
+    call("private_reply", {"comment": comment, "text": "Thanks!"})
     call("comment_hide", {"comment": comment, "hide": True})
     call("comments_enabled_set", {"media": media, "enabled": False})
     call("comment_delete", {"comment": comment})
     call("message_send", {"person": person, "text": "Hello"})
-    assert sorted(seen) == sorted(INSTAGRAM) and len(INSTAGRAM) == 24
+    assert sorted(seen) == sorted(INSTAGRAM) and len(INSTAGRAM) == 27

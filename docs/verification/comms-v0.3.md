@@ -1,12 +1,45 @@
 # Comms v0.3 verification
 
-Spec: `docs/comms-spec-v0.3.md` (rev 2 + R-001; SHA-256 prefix `0a893d8d6a6b92a8`). Design:
-`docs/superpowers/specs/2026-09-24-comms-v0.3-design.md` (rev 2 + R-001; `b91671682376f102`). Both
-pins live in `docs/verification/comms-v0.3-rulings.md`, and `tests/security/test_v03_preflight.py`
-fails on any edit that is not pinned there. Plan: `docs/superpowers/plans/2026-09-24-comms-v0.3.md`
-rev 2, executed inline and test-first. A fail-fast full gate runs before every commit.
+## Verification on 26 December 2026
 
-Each part below records the state at its own head; later parts supersede earlier ones where they differ. Until 2026-09-27 nothing here had touched Telegram or Meta; the live runs since are summarised under "Live operation" at the end. Live acceptance is owner-run and counts as evidence only.
+Tested `02fbecb023219439359cd516dc4d1ad0bac29e92` on `comms-audit-fixes` against
+`main` at `ff334cd`. The code includes the Telegram and Instagram audit, the Pinterest
+actor and the worker and delivery pause fixes. The [rulings register](comms-v0.3-rulings.md)
+pins the current specifications. The [actor matrix](comms-v0.3-actor-matrix.md) maps
+provider operations to tools.
+
+| Check | Result |
+|---|---|
+| Default Python suite | 6,350 passed in one run. Four opt-in checks skipped. One Starlette deprecation warning. |
+| Installed CLI and daemon | 127 passed, zero failures or skips. The 53 daemon checks include a call to every catalog tool over HTTP with either a schema-valid result or its expected refusal. |
+| Scripted account flows | All 27 Instagram and 18 Pinterest tools succeeded with configured test accounts. Pinterest coverage includes OAuth, a video Pin, replay, quota, renewal, reauthorization, audit verification and removal. |
+| Bounded models | 57 passed, including 544 states with 22 assertions, 96,528 campaign states with 11 properties and 4,728 operations states. These tests also run in the default suite. |
+| WhatsVault and relay | 450 WhatsVault tests and 15 Worker tests passed. Relay types and TypeScript passed with the shared signature fixtures present. |
+| Build and static checks | Locked sync, lock validation, 23 contract files, Ruff checks and formatting, mypy on 355 modules, source distribution and wheel passed. The archive contained only tracked files and generated package metadata. All packaged comms modules matched the checkout. |
+| Running MCP server | After restarting the on-demand daemon, the stdio client returned all 175 tool records in order. Input and output schemas, descriptions, annotations and interaction flags matched the catalog with digest prefix `38c9fa848a0a5433`. |
+
+**Scope.** The default run skips three installed-service checks and one Telegram Test DC
+test. This host uses the on-demand daemon. The end-to-end tests use temporary state,
+scripted providers and a local relay. The live conformance adapters currently skip with
+`NOT_CONFIGURED` even with account descriptions. No live publish, message or account
+change was part of this verification.
+
+**Outstanding work.** The [5 October Instagram record](live-acceptance/2026-10-05-instagram.md)
+documents GI-3 and GI-5 passing, GI-1, GI-4 and GI-8 partially exercised, and GI-2, GI-6
+and GI-7 pending. The December changes need their own owner checks. Pinterest GP-1
+through GP-7, D39-B, R-IG0 and R-PN0 remain open. The relay lockfile is unchanged from
+the base. `npm audit --omit=dev` found no runtime advisories. The development audit
+reported 12 findings (one critical, eight high and three moderate). Update and retest
+the relay toolchain separately.
+
+## Historical verification
+
+The sections below record individual revisions. For example, the 130-tool sweep predates
+the Instagram and Pinterest additions. Earlier provider sessions are evidence for the
+versions tested at the time. The original review used `docs/comms-spec-v0.3.md`
+(rev 2 + R-001, SHA-256 prefix `0a893d8d6a6b92a8`),
+`docs/superpowers/specs/2026-09-24-comms-v0.3-design.md` (rev 2 + R-001,
+`b91671682376f102`) and `docs/superpowers/plans/2026-09-24-comms-v0.3.md` (rev 2).
 
 ## Part A: the constitutional cutover
 

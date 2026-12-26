@@ -4,8 +4,9 @@
 ``comms.json`` and registered with an active token. The first use of an account in this daemon's
 lifetime calls ``GET /me?fields=user_id,username`` and compares ``user_id`` (the ``<IG_ID>``;
 ``id`` is app-scoped) with the registered one: a mismatch blocks the alias until the operator
-re-adds it, and nothing is sent for it. The username is live and untrusted: it is echoed under
-``untrusted`` and never stored. No network at construction.
+re-adds it, and nothing is sent for it. ``fresh`` asks again (``whoami``) and refreshes the
+cache. The username is live and untrusted: it is echoed under ``untrusted`` and never stored.
+No network at construction.
 """
 
 from __future__ import annotations
@@ -110,13 +111,14 @@ class InstagramAccounts:
             raise CommsError("NOT_CONFIGURED")
         return runtime
 
-    def username(self, runtime: AccountRuntime) -> str:
-        """The live username, checking the identity once per daemon lifetime (4.5)."""
+    def username(self, runtime: AccountRuntime, *, fresh: bool = False) -> str:
+        """The live username, checking the identity once per daemon lifetime (4.5), or now
+        when ``fresh``."""
         with self._lock:
             if runtime.alias in self._blocked:
                 raise CommsError("IDENTITY_MISMATCH")
             known = self._checked.get(runtime.alias)
-        if known is not None:
+        if known is not None and not fresh:
             return known
         user_id, username = read_identity(runtime.api)
         with self._lock:

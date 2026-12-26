@@ -1,7 +1,7 @@
 """Telethon on its own thread and event loop (D39-PRE Task E10a).
 
-The comms user-actor adapters are synchronous and run on the daemon's event-loop thread (one
-SQLite connection, one thread). Telethon is asynchronous and bound to the loop it was created
+The comms user-actor adapters are synchronous and run in the daemon's lanes
+(``runtime/lanes.py``) or, for an operator command, on its event-loop thread. Telethon is asynchronous and bound to the loop it was created
 on, so it cannot be driven from that same loop without re-entering it. The daemon therefore
 builds and runs its one ``TelethonSession`` on a dedicated thread:
 
@@ -21,6 +21,8 @@ import inspect
 import threading
 from collections.abc import Coroutine
 from typing import Any
+
+from comms.core.turn import provider_io
 
 __all__ = ["LoopBoundSession", "TelethonThread"]
 
@@ -73,6 +75,10 @@ class TelethonThread:
     def run(self, coroutine: Coroutine[Any, Any, Any]) -> Any:
         """Run on the Telethon loop and wait for the result (the adapters' ``Runner``)."""
         future = self._submit(coroutine)
+        with provider_io():  # Telegram is slow: other calls may use the connection meanwhile
+            return self._wait(future)
+
+    def _wait(self, future: concurrent.futures.Future[Any]) -> Any:
         try:
             return future.result(timeout=self._timeout)
         except concurrent.futures.TimeoutError:

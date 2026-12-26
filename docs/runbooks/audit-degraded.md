@@ -1,6 +1,9 @@
 # Audit integrity degraded
 
-The latch is set when an anchor refresh fails or a retention root does not verify. While it is set no new external effect starts; work already started still records.
+An anchor refresh failure or a retention root that fails verification can set the audit
+latch. Reads remain available and work already in progress can record its outcome. Workers
+recheck the latch before starting queued work that would cause an external effect. If the
+latch trips during a campaign, the remaining deliveries stay pending.
 
 1. See why.
 
@@ -15,4 +18,8 @@ The latch is set when an anchor refresh fails or a retention root does not verif
    comms audit repair
    ```
 
-If repair refuses, do not force anything: keep the database and the anchor as they are and restore the anchor from its last good copy, or escalate.
+After a successful repair the running daemon resumes its workers automatically. Check the
+recorded outcomes and let the daemon continue pending deliveries without resubmitting them.
+
+If repair refuses, keep the database and the anchor as they are and restore the anchor from
+its last good copy, or escalate.

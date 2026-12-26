@@ -31,13 +31,22 @@ or cannot be undone) goes under `permissions.ask`. This repository's `.claude/se
 the worked example, and `tests/security/test_host_permissions.py` keeps its ask list equal to
 the catalog's consequential tools.
 
-**Instagram (proposed A49).** Its eight writes are in the ask list like every other
-consequential tool. Four of them (`comms_instagram_publish`, `comment_reply`, `comment_delete`,
-`message_send`) also carry `requires_user_interaction`, so Claude Code prompts on every call to
-them, in every permission mode, with no "don't ask again"; `claude -p` and `dontAsk` deny them.
-Allowing the Instagram reads by name also auto-approves reading comments and DMs, which are other
-people's data: decide that per project. Set `instagram.default` in `comms.json` to the account a
-project reads by default; a write always names its `account`.
+**Instagram (proposed A49).** The ask list covers all ten writes. Six also carry
+`requires_user_interaction` — `comms_instagram_publish`, `comms_instagram_comment_create`,
+`comms_instagram_comment_reply`, `comms_instagram_comment_delete`, `comms_instagram_private_reply`
+and `comms_instagram_message_send`. Allowing Instagram reads can auto-approve access to other
+people's comments and DMs. Choose the allowed reads per project.
+
+**Pinterest (proposed A50).** The ask list covers all five writes. Three also carry
+`requires_user_interaction` — `comms_pinterest_board_create`, `comms_pinterest_pin_create`
+and `comms_pinterest_pin_delete`. Boards default to `PUBLIC` and can be created as `PROTECTED`.
+Check the destination board and app access tier before publishing. Verify Trial visibility
+with GP-6 in the [Pinterest runbook](live-acceptance-pinterest.md). Pin deletion is irreversible.
+
+For both services, set the default read account in `comms.json` with `instagram.default` or
+`pinterest.default`. Both publish previews and every write require an explicit `account`. Check for a prompt on each flagged call
+in the installed client using [GI-6](live-acceptance-instagram.md) and
+[GP-7](live-acceptance-pinterest.md). Keep the ask rules in place.
 
 Restart Claude Code; `/mcp` shows `comms` connected with its tools. The seed file stays 0600 and
 never enters a repository.
@@ -60,7 +69,7 @@ filled, into `docs/verification/comms-v0.3-acceptance/<date>-claude-code.md` (D3
 | Catalog digest the client saw | PENDING OWNER |
 | Catalog digest of the artifact | PENDING OWNER |
 | Auth | local stdio proxy with a `cml1` lease (`comms mcp --stdio`) |
-| Visible tools (count; every catalog tool listed? 130 since A47; 152 with proposed A49) | PENDING OWNER |
+| Visible tools out of 175 and any missing names | PENDING OWNER |
 | A read: `comms_group_list`, then `comms_context_recent` on a disposable group | PENDING OWNER |
 | A write: `comms_message_send` from the bot into the disposable group | PENDING OWNER |
 | A destructive call: `comms_message_delete` of that message (the client must mark it destructive and confirm) | PENDING OWNER |

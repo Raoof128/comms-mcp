@@ -16,13 +16,19 @@ ROOT = Path(__file__).resolve().parents[2]
 FLAGGED = {
     "comms_instagram_publish",
     "comms_instagram_comment_reply",
+    "comms_instagram_comment_create",  # R-CAT1
+    "comms_instagram_private_reply",  # R-CAT1
     "comms_instagram_comment_delete",
     "comms_instagram_message_send",
+    # proposed A50 (D-P3): the public and the irreversible Pinterest writes
+    "comms_pinterest_board_create",
+    "comms_pinterest_pin_create",
+    "comms_pinterest_pin_delete",
 }
 META = {"anthropic/requiresUserInteraction": True}
 
 
-def test_meta_is_on_exactly_the_four_flagged_tools():
+def test_meta_is_on_exactly_the_flagged_tools():
     payload = tools_list_payload()
     assert {e["name"] for e in payload if "_meta" in e} == FLAGGED
     assert all(e["_meta"] == META for e in payload if "_meta" in e)

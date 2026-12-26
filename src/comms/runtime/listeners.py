@@ -26,7 +26,7 @@ from starlette.applications import Starlette
 from starlette.responses import Response
 from starlette.routing import Route
 
-from comms.mcp.dispatch import AuthenticatedClient, Dispatcher
+from comms.mcp.dispatch import AuthenticatedClient, Dispatcher, Runner
 from comms.mcp.http import build_http_app, oauth_authenticator
 from comms.mcp.oauth.server import SCOPE, Built, OAuthSettings
 
@@ -86,7 +86,9 @@ class Listeners:
     paths: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
 
-def _remote_app(dispatcher: Dispatcher, remote: RemoteListener, host: str) -> Any:
+def _remote_app(
+    dispatcher: Dispatcher, remote: RemoteListener, host: str, run: Runner | None
+) -> Any:
     public = urlparse(remote.settings.issuer)
     mcp = build_http_app(
         dispatcher,
@@ -95,6 +97,7 @@ def _remote_app(dispatcher: Dispatcher, remote: RemoteListener, host: str) -> An
         port=remote.port,
         allowed_hosts=(f"{host}:{remote.port}", public.netloc),
         allowed_origins=(f"http://{host}:{remote.port}", f"{public.scheme}://{public.netloc}"),
+        run=run,
     )
     resource_routes = create_protected_resource_routes(
         AnyHttpUrl(remote.settings.resource),
@@ -122,12 +125,17 @@ def build_listeners(
     local_port: int,
     remote: RemoteListener | None = None,
     webhook: Any | None = None,
+    run: Runner | None = None,
 ) -> Listeners:
     local = _ExactPaths(
-        {"/mcp": build_http_app(dispatcher, local_authenticate, host=host, port=local_port)}
+        {
+            "/mcp": build_http_app(
+                dispatcher, local_authenticate, host=host, port=local_port, run=run
+            )
+        }
     )
     return Listeners(
         local=local,
-        remote=_remote_app(dispatcher, remote, host) if remote is not None else None,
+        remote=_remote_app(dispatcher, remote, host, run) if remote is not None else None,
         webhook=_ExactPaths({"/webhooks/meta": webhook}) if webhook is not None else None,
     )

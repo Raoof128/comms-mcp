@@ -22,7 +22,7 @@ from comms.core.campaigns.binding import identity_binding
 from comms.core.delivery.commitment import commit_context
 from comms.core.errors import CommsError
 from comms.core.keys.slots import KeySlotError, KeySlotStore, load_active
-from comms.mcp.dispatch import Dispatcher
+from comms.mcp.dispatch import Dispatcher, Runner
 from comms.mcp.http import lease_authenticator
 from comms.mcp.oauth.server import Built, OAuthSettings, build_oauth
 from comms.runtime.adapters import Adapters
@@ -31,6 +31,7 @@ from comms.runtime.hello import hello_handler
 from comms.runtime.instagram import InstagramService
 from comms.runtime.listeners import Listeners, RemoteListener, build_listeners
 from comms.runtime.operator import LegacySide, OperatorContext, operator_handler
+from comms.runtime.pinterest import PinterestService
 from comms.runtime.tool_calls import tool_call_handler
 from comms.services.account import AccountService
 from comms.services.campaigns import CampaignService
@@ -149,6 +150,7 @@ def build_comms_runtime(
     remote: RemoteConfig | None = None,
     legacy: LegacySide | None = None,
     operator_fields: Mapping[str, Any] | None = None,
+    run: Runner | None = None,
 ) -> CommsRuntime:
     capability = CapabilityService(adapters.capability, clock=clock)
     executor = MutationExecutor(writer, adapters.admin)
@@ -194,6 +196,11 @@ def build_comms_runtime(
             executor=executor,
             publisher=adapters.publisher,
         ),
+        pinterest=None  # proposed A50
+        if adapters.pinterest is None
+        else PinterestService(
+            conn, adapters.pinterest, capability, handles, clock=clock, executor=executor
+        ),
     )
     dispatcher = Dispatcher(build_registry(services))
     oauth = None
@@ -216,12 +223,13 @@ def build_comms_runtime(
         local_port=local_port,
         remote=remote_listener,
         webhook=adapters.webhook,
+        run=run,
     )
     return CommsRuntime(
         services=services,
         dispatcher=dispatcher,
         admin_handlers={
-            "tool call": tool_call_handler(dispatcher),
+            "tool call": tool_call_handler(dispatcher, run),
             "operator": operator_handler(
                 OperatorContext(
                     writer=writer,

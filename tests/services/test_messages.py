@@ -176,3 +176,42 @@ def test_forward_goes_to_the_destination_with_the_source_message(world):
     assert result["result"] == "SUCCEEDED" and result["message"].startswith("cmg_")
     ((capability, args),) = [c for a in admins.values() for c in a.calls]
     assert capability is C.MESSAGE_FORWARD and args == {"from_chat": "-99", "message_id": 7}
+
+
+# -- R-CAT1: how a Telegram message is dressed --------------------------------------------------
+
+DRESS = {"format": "html", "silent": True, "link_preview": False}
+
+
+@pytest.mark.parametrize("actor", ["telegram_bot", "telegram_user"])
+def test_a_message_is_dressed_and_posted_in_its_topic(world, actor):
+    service, admins = _service(world)
+    target = _both(world)[actor]
+    topic = object_ref(
+        world["conn"], "topic", "telegram", actor,
+        destination_id(world["conn"], target.destination_ref), "31", now=NOW,
+    )  # fmt: skip
+    out = service.send(
+        CTX, world["grp"], _both(world), "<b>Hi</b>", _req(), actor=actor, topic=topic,
+        options=DRESS,
+    )  # fmt: skip
+    assert out["result"] == "SUCCEEDED"
+    assert admins[actor].calls == [
+        (C.MESSAGE_SEND, {"text": "<b>Hi</b>", **DRESS, "message_thread_id": 31})
+    ]
+
+
+def test_bad_markup_is_refused_before_anything_is_sent(world):
+    service, admins = _service(world)
+    with pytest.raises(CommsError) as refused:
+        service.send(CTX, world["grp"], _both(world), "<b>Hi", _req(), options={"format": "html"})
+    assert refused.value.code == "INVALID_ARGUMENT" and admins["telegram_bot"].calls == []
+
+
+def test_whatsapp_takes_no_telegram_dress(world):
+    service, admins = _service(world)
+    for extra in ({"options": {"silent": True}}, {"topic": "top_" + "a" * 26}):
+        with pytest.raises(CommsError) as refused:
+            service.send(CTX, world["grp"], {"whatsapp_cloud": world["wa"]}, "Hi", _req(), **extra)
+        assert refused.value.code == "INVALID_ARGUMENT"
+    assert admins["whatsapp_cloud"].calls == []

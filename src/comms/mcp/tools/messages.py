@@ -22,13 +22,22 @@ from comms.mcp.schemas import (
     write_result,
 )
 from comms.mcp.spec import ToolSpec
-from comms.mcp.tools.context import CONTEXT_FAILURES, CURSOR, PAGE, SEARCH_RESULT
+from comms.mcp.tools.context import CONTEXT_FAILURES, CURSOR, PAGE, SEARCH_RESULT, WINDOW
 
 __all__ = ["MESSAGE_TOOLS"]
 
 _GROUP = ref("group")
 _MESSAGE = ref("message")
 _TEXT = string(1, 4096)
+# How a Telegram message is dressed (R-CAT1); INVALID_ARGUMENT for a WhatsApp group.
+_FORMAT = {
+    **enum(("plain", "html")),
+    "description": "html: <b> <i> <u> <s> <tg-spoiler> <code> <pre> <blockquote> <a href>, with "
+    "&lt; &gt; &amp; for the characters themselves. Telegram only.",
+}
+_SILENT = {"type": "boolean", "description": "Deliver without a sound. Telegram only."}
+_PREVIEW = {"type": "boolean", "description": "false: no link preview. Telegram only."}
+_TOPIC = {**ref("topic"), "description": "The forum topic to post in. Telegram only."}
 _SENT = write_result(message=nullable(_MESSAGE))
 _DONE = write_result()
 _DELETED = write_result(scope=nullable(enum(("local", "everyone", "provider_defined"))))
@@ -70,11 +79,12 @@ MESSAGE_TOOLS: tuple[ToolSpec, ...] = (
     read(
         "comms_message_context",
         "Message in context",
-        "The messages around one message, by its ref.",
+        "The messages around one message, by its ref. truncated: true means the farthest were "
+        "left out for size: ask for fewer, or around one at the edge.",
         "message.context",
         {"group": _GROUP, "message": _MESSAGE, "before": integer(0, 50), "after": integer(0, 50)},
         ["group", "message"],
-        PAGE,
+        WINDOW,
         failures=CONTEXT_FAILURES,
         open_world=True,
     ),
@@ -84,7 +94,15 @@ MESSAGE_TOOLS: tuple[ToolSpec, ...] = (
         "Send text to a group. actor=telegram_user sends it as the owner and never falls back "
         "to the bot; without actor the bot is preferred.",
         "message.send",
-        {"group": _GROUP, "text": _TEXT, "actor": ACTOR},
+        {
+            "group": _GROUP,
+            "text": _TEXT,
+            "actor": ACTOR,
+            "topic": _TOPIC,
+            "format": _FORMAT,
+            "silent": _SILENT,
+            "link_preview": _PREVIEW,
+        },
         ["group", "text"],
         _SENT,
         capability=C.MESSAGE_SEND,
@@ -94,7 +112,16 @@ MESSAGE_TOOLS: tuple[ToolSpec, ...] = (
         "Reply to a message",
         "Reply to one message, by its ref.",
         "message.reply",
-        {"group": _GROUP, "message": _MESSAGE, "text": _TEXT, "actor": ACTOR},
+        {
+            "group": _GROUP,
+            "message": _MESSAGE,
+            "text": _TEXT,
+            "actor": ACTOR,
+            "topic": _TOPIC,
+            "format": _FORMAT,
+            "silent": _SILENT,
+            "link_preview": _PREVIEW,
+        },
         ["group", "message", "text"],
         _SENT,
         capability=C.MESSAGE_SEND,
@@ -104,7 +131,14 @@ MESSAGE_TOOLS: tuple[ToolSpec, ...] = (
         "Edit a message",
         "Replace a message's text. Only its sender's actor can edit it.",
         "message.edit",
-        {"group": _GROUP, "message": _MESSAGE, "text": _TEXT, "actor": ACTOR},
+        {
+            "group": _GROUP,
+            "message": _MESSAGE,
+            "text": _TEXT,
+            "actor": ACTOR,
+            "format": _FORMAT,
+            "link_preview": _PREVIEW,
+        },
         ["group", "message", "text"],
         _DONE,
         capability=C.MESSAGE_EDIT,
@@ -153,6 +187,9 @@ MESSAGE_TOOLS: tuple[ToolSpec, ...] = (
             "media": ref("media"),
             "caption": string(0, 1024),
             "actor": ACTOR,
+            "topic": _TOPIC,
+            "format": _FORMAT,
+            "silent": _SILENT,
         },
         ["group", "kind"],
         _SENT,

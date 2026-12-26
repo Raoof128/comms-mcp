@@ -345,3 +345,16 @@ def test_the_tools_answer_through_the_real_dispatcher(world):
     )
     unconfigured = _dispatcher(world, None).call(client, "comms_instagram_whoami", {})
     assert unconfigured.error_code == "NOT_CONFIGURED"
+
+
+def test_a_carousel_lists_its_items_in_order(world):
+    media = _seed_media(world, "CAROUSEL_ALBUM")
+    assert _valid("media_get", world["service"].media_get({"media": media}))["children"] is None
+    ids = ["17900000000000101", "17900000000000100"]
+    raw = {"id": MEDIA_ID, "media_type": "CAROUSEL_ALBUM", "children": {"data": [
+        {"id": ids[0], "media_type": "VIDEO"}, {"id": ids[1], "media_type": "IMAGE"}]}}  # fmt: skip
+    _route(world, "GET", f"/v25.0/{MEDIA_ID}", _json(200, raw))
+    out = _valid("media_get", world["service"].media_get({"media": media}))
+    assert [c["media_type"] for c in out["children"]] == ["VIDEO", "IMAGE"]
+    assert all(c["media"].startswith("igm_") for c in out["children"])
+    assert not any(i in str(out) for i in ids)

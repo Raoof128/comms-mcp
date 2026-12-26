@@ -11,10 +11,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from comms.core.providers import media
 from comms.core.providers.capability import Capability as C
 from comms.transports.telegram import chat_specs as specs
 from comms.transports.telegram.args import boolean, positive_int, take, text
+from comms.transports.telegram.media_args import send_media_fields
+from comms.transports.telegram.message_args import GENERAL_TOPIC, formatted, split_options
 
 __all__ = ["DELETE_SCOPE", "MESSAGE_REQUESTS"]
 
@@ -22,17 +23,38 @@ DELETE_SCOPE = "everyone"
 TEXT_MAX = 4096
 
 
+def _dressed(options: Mapping[str, Any]) -> dict[str, Any]:
+    """The options' Bot API parameters, only those that change something (R-CAT1)."""
+    params: dict[str, Any] = {}
+    if options.get("silent"):
+        params["disable_notification"] = True
+    if options.get("link_preview") is False:
+        params["link_preview_options"] = {"is_disabled": True}
+    if options.get("message_thread_id", GENERAL_TOPIC) != GENERAL_TOPIC:
+        params["message_thread_id"] = options["message_thread_id"]
+    return params
+
+
 def _send(chat_id: int, args: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
-    fields = take(args, {"text": text(1, TEXT_MAX)}, {"reply_to_message_id": positive_int})
-    params: dict[str, Any] = {"chat_id": chat_id, "text": fields["text"]}
+    rest, options = split_options(args, "format", "silent", "link_preview", "message_thread_id")
+    fields = take(rest, {"text": text(1, TEXT_MAX)}, {"reply_to_message_id": positive_int})
+    body, entities = formatted(fields["text"], options)
+    params: dict[str, Any] = {"chat_id": chat_id, "text": body, **_dressed(options)}
+    if entities:
+        params["entities"] = entities
     if "reply_to_message_id" in fields:
         params["reply_parameters"] = {"message_id": fields["reply_to_message_id"]}
     return "sendMessage", params
 
 
 def _edit(chat_id: int, args: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
-    fields = take(args, {"message_id": positive_int, "text": text(1, TEXT_MAX)}, {})
-    return "editMessageText", {"chat_id": chat_id, **fields}
+    rest, options = split_options(args, "format", "link_preview")
+    fields = take(rest, {"message_id": positive_int, "text": text(1, TEXT_MAX)}, {})
+    body, entities = formatted(fields["text"], options)
+    params = {"chat_id": chat_id, "message_id": fields["message_id"], "text": body}
+    if entities:
+        params["entities"] = entities
+    return "editMessageText", {**params, **_dressed(options)}
 
 
 def _delete(chat_id: int, args: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -49,30 +71,21 @@ def _forward(chat_id: int, args: Mapping[str, Any]) -> tuple[str, dict[str, Any]
 
 
 PHOTO_MAX = 10 * 1024 * 1024  # the Bot API's multipart photo limit
-_MEDIA_FIELDS = frozenset({"kind", "caption", "data", "mime", "media_id"})
 
 
 def send_media(chat_id: int, args: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
     """A47 (H4): ``sendPhoto`` or ``sendDocument``, from bytes or from a held file; the file
     itself is attached by ``BotAdmin``. Checked before any call."""
-    kind = args.get("kind")
-    if (
-        kind not in media.KINDS
-        or set(args) - _MEDIA_FIELDS
-        or ("data" in args) == ("media_id" in args)
-    ):
-        raise ValueError("operation arguments are malformed")
-    params: dict[str, Any] = {"chat_id": chat_id}
-    if args.get("caption"):
-        params["caption"] = media.caption(args["caption"])
-    if "data" in args:
-        data, mime = args["data"], args.get("mime")
-        if not isinstance(data, bytes) or not data or not isinstance(mime, str):
-            raise ValueError("operation arguments are malformed")
-        if kind == "photo" and (len(data) > PHOTO_MAX or media.image_type(data) is None):
-            raise ValueError("photo refused")  # a JPEG or PNG of at most 10 MB
-    elif not isinstance(args["media_id"], str) or not args["media_id"]:
-        raise ValueError("operation arguments are malformed")
+    args, options = split_options(args, "format", "silent", "message_thread_id")
+    kind, caption = send_media_fields(args)
+    caption, entities = formatted(caption, options)
+    if kind == "photo" and len(args.get("data", b"")) > PHOTO_MAX:
+        raise ValueError("photo refused")  # at most 10 MB
+    params: dict[str, Any] = {"chat_id": chat_id, **_dressed(options)}
+    if caption:
+        params["caption"] = caption
+    if entities:
+        params["caption_entities"] = entities
     return ("sendPhoto" if kind == "photo" else "sendDocument"), params
 
 

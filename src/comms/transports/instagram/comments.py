@@ -15,21 +15,26 @@ from comms.transports.instagram import store
 from comms.transports.instagram.accounts import AccountRuntime
 from comms.transports.instagram.media import clean, count, provider_id
 
-__all__ = ["COMMENT_FIELDS", "comment_item"]
+__all__ = ["COMMENT_FIELDS", "comment_items"]
 
 COMMENT_FIELDS = "id,text,timestamp,username,like_count,hidden"
 
 
-def comment_item(
-    conn: Any, runtime: AccountRuntime, raw: Mapping[str, Any], *, now: datetime
-) -> dict[str, Any]:
-    ident = provider_id(raw.get("id"))
-    stamp = raw.get("timestamp")
-    return {
-        "comment": store.object_ref(conn, runtime.account_id, "comment", ident, now=now),
-        "timestamp": clean(stamp, 32),
-        "like_count": count(raw.get("like_count")),
-        "hidden": raw.get("hidden") if isinstance(raw.get("hidden"), bool) else None,
-        "untrusted": {"username": clean(raw.get("username"), 64)},
-        "untrusted_text": clean(raw.get("text"), 2200),
-    }
+def comment_items(
+    conn: Any, runtime: AccountRuntime, rows: list[Any], *, now: datetime
+) -> list[dict[str, Any]]:
+    """A page's comments, its refs minted in one transaction."""
+    found = [raw for raw in rows if isinstance(raw, Mapping)]
+    idents = [provider_id(raw.get("id")) for raw in found]
+    refs = store.object_refs(conn, runtime.account_id, "comment", idents, now=now)
+    return [
+        {
+            "comment": ref,
+            "timestamp": clean(raw.get("timestamp"), 32),
+            "like_count": count(raw.get("like_count")),
+            "hidden": raw.get("hidden") if isinstance(raw.get("hidden"), bool) else None,
+            "untrusted": {"username": clean(raw.get("username"), 64)},
+            "untrusted_text": clean(raw.get("text"), 2200),
+        }
+        for ref, raw in zip(refs, found, strict=True)
+    ]

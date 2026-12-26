@@ -16,12 +16,14 @@ __all__ = ["SendAttempt", "SendRefused"]
 class SendAttempt:
     """One send's classified outcome (C15): ``sent`` (with the message id when Telegram gave
     one), ``duplicate`` (RANDOM_ID_DUPLICATE: an earlier copy was accepted), ``refused`` (a
-    documented refusal), ``flood``, ``ambiguous`` (a drop, a timeout, a server error), or
-    ``failed`` (anything else)."""
+    documented refusal, with its service ``code``), ``flood``, ``unsent`` (the request provably
+    never left), ``ambiguous`` (a drop, a timeout, a server error), or ``failed`` (anything
+    else)."""
 
-    outcome: Literal["sent", "duplicate", "refused", "flood", "ambiguous", "failed"]
+    outcome: Literal["sent", "duplicate", "refused", "flood", "unsent", "ambiguous", "failed"]
     message_id: int | None = None
     retry_after: int | None = None
+    code: str | None = None
 
 
 class SendRefused(Exception):

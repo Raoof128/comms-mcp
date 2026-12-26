@@ -52,6 +52,10 @@ ignore_missing_imports = true
 module = "sqlcipher3.*"
 ignore_missing_imports = true
 
+[tool.hatch.build.targets.sdist]
+# Local session notes must stay private even when building without a Git checkout.
+exclude = ["/.remember"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/comms", "src/telegram_mcp", "transports/whatsapp/src/whatsvault"]
 

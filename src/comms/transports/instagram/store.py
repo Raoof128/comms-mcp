@@ -31,6 +31,7 @@ __all__ = [
     "mark_container",
     "mark_identity_checked",
     "object_ref",
+    "object_refs",
     "record_container",
     "register_account",
     "remove_account",
@@ -44,7 +45,7 @@ _KIND_PREFIX = {
     "person": "instagram_person",
 }
 _CONTAINER_KINDS = frozenset({"image", "reel", "story", "carousel", "child"})  # story: R-IG10
-_STATUSES = frozenset({"IN_PROGRESS", "FINISHED", "ERROR", "EXPIRED", "PUBLISHED"})
+CONTAINER_STATUSES = frozenset({"IN_PROGRESS", "FINISHED", "ERROR", "EXPIRED", "PUBLISHED"})
 
 
 @dataclass(frozen=True)
@@ -144,26 +145,39 @@ def mark_identity_checked(conn: Any, ref: str, *, now: datetime) -> None:
 
 def object_ref(conn: Any, account_id: int, kind: str, identity: str, *, now: datetime) -> str:
     """The object's ref: the existing one (its ``last_seen_at`` refreshed) or a new one."""
-    if kind not in _KIND_PREFIX or not isinstance(identity, str) or not 1 <= len(identity) <= 64:
+    return object_refs(conn, account_id, kind, [identity], now=now)[0]
+
+
+def object_refs(
+    conn: Any, account_id: int, kind: str, identities: list[str], *, now: datetime
+) -> list[str]:
+    """``object_ref`` for a list page, in order, all in one transaction."""
+    if kind not in _KIND_PREFIX or not all(
+        isinstance(i, str) and 1 <= len(i) <= 64 for i in identities
+    ):
         raise CommsError("INVALID_ARGUMENT")
+    if not identities:
+        return []
     stamp = timeutil.iso(now)
     with write_tx(conn):
-        row = conn.execute(
-            "SELECT id, ref FROM instagram_objects WHERE account_id = ? AND kind = ?"
-            " AND provider_identity = ?",
-            (account_id, kind, identity),
-        ).fetchone()
-        if row is not None:
-            conn.execute(
-                "UPDATE instagram_objects SET last_seen_at = ? WHERE id = ?", (stamp, row[0])
-            )
-            return str(row[1])
-        ref = refs.mint(_KIND_PREFIX[kind])
-        conn.execute(
-            "INSERT INTO instagram_objects (ref, account_id, kind, provider_identity, created_at,"
-            " last_seen_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (ref, account_id, kind, identity, stamp, stamp),
-        )
+        return [_upsert(conn, account_id, kind, identity, stamp) for identity in identities]
+
+
+def _upsert(conn: Any, account_id: int, kind: str, identity: str, stamp: str) -> str:
+    row = conn.execute(
+        "SELECT id, ref FROM instagram_objects WHERE account_id = ? AND kind = ?"
+        " AND provider_identity = ?",
+        (account_id, kind, identity),
+    ).fetchone()
+    if row is not None:
+        conn.execute("UPDATE instagram_objects SET last_seen_at = ? WHERE id = ?", (stamp, row[0]))
+        return str(row[1])
+    ref = refs.mint(_KIND_PREFIX[kind])
+    conn.execute(
+        "INSERT INTO instagram_objects (ref, account_id, kind, provider_identity, created_at,"
+        " last_seen_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (ref, account_id, kind, identity, stamp, stamp),
+    )
     return ref
 
 
@@ -232,7 +246,7 @@ def containers_since(conn: Any, account_id: int, since: datetime) -> int:
 
 
 def mark_container(conn: Any, ref: str, status: str, media_ref: str | None = None) -> None:
-    if status not in _STATUSES:
+    if status not in CONTAINER_STATUSES:
         raise CommsError("INVALID_ARGUMENT")
     with write_tx(conn):
         conn.execute(

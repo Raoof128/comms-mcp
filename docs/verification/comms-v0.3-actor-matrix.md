@@ -40,6 +40,11 @@ MTProto rows cover both a basic group (`messages.*`) and a supergroup or channel
 
 ## Messages
 
+Both Telegram actors accept `format`, `silent`, `link_preview` and `topic` on sends
+and replies. Edits accept `format` and `link_preview`. Media sends accept `format`,
+`silent` and `topic`. The `truncated` flag on `comms_context_around_message` and
+`comms_message_context` tells the caller when a limit cut the window short (R-CAT1, R-CAT2).
+
 | Tool | telegram_bot | telegram_user | whatsapp_cloud |
 |---|---|---|---|
 | `comms_message_send` | A done [message.send]: `sendMessage` | A done [message.send]: `messages.sendMessage` | A done [group.message.send]: `POST /{phone}/messages` (`recipient_type: group`; G8) |
@@ -123,7 +128,7 @@ MTProto rows cover both a basic group (`messages.*`) and a supergroup or channel
 
 ## Instagram (proposed A49)
 
-The Instagram API with Instagram Login (`graph.instagram.com`, `docs/instagram-spec-v0.6.md`). One actor, `instagram`, addressed by account (`iga_`), never by group, so these rows have their own column and the group actors have none here. Each row is proved by `tests/runtime/test_instagram_reads.py` (IG-2), `tests/runtime/test_instagram_writes.py` (IG-3) and `tests/runtime/test_instagram_publish.py` (IG-4).
+The Instagram API with Instagram Login (`graph.instagram.com`, `docs/instagram-spec-v0.6.md`). One actor, `instagram`, addressed by account (`iga_`), never by group, so these rows have their own column and the group actors have none here. Each row is proved by `tests/runtime/test_instagram_reads.py` (IG-2), `tests/runtime/test_instagram_writes.py` (IG-3) and `tests/runtime/test_instagram_publish.py` (IG-4). The Story and December cases also use `tests/runtime/test_instagram_stories.py`, `tests/runtime/test_instagram_sweep.py` and `tests/runtime/test_instagram_polish.py`.
 
 | Tool | instagram |
 |---|---|
@@ -137,18 +142,41 @@ The Instagram API with Instagram Login (`graph.instagram.com`, `docs/instagram-s
 | `comms_instagram_tag_list` | A done [tag.list]: `GET /{ig-id}/tags` |
 | `comms_instagram_conversation_list` / `comms_instagram_conversation_messages` | A done [history.read]: `GET /me/conversations`, `GET /{conversation-id}`, `GET /{message-id}` |
 | `comms_instagram_publish_quota` / `comms_instagram_publish_preview` | A done [publishing.quota_read]: `GET /{ig-id}/content_publishing_limit`, plus the local `igk_` ledger |
+| `comms_instagram_container_status` | A done [publishing.quota_read]: `GET /{container-id}?fields=status_code` (R-CAT1) |
 | `comms_instagram_container_create` | A done [media.container_create]: `POST /{ig-id}/media` (an `igk_` ledger row) |
 | `comms_instagram_carousel_create` | A done [media.carousel_create]: `POST /{ig-id}/media` with `media_type=CAROUSEL` and this account's child `igk_` |
 | `comms_instagram_publish` | A done [media.publish]: `GET /{container-id}?fields=status_code`, then `POST /{ig-id}/media_publish` |
 | `comms_instagram_comment_reply` | A done [comment.reply]: `POST /{comment-id}/replies` |
+| `comms_instagram_comment_create` | A done [comment.reply]: `POST /{media-id}/comments` (R-CAT1) |
+| `comms_instagram_private_reply` | A done [message.reply]: `POST /{ig-id}/messages` with `recipient.comment_id` (one per comment, within 7 days; R-CAT1) |
 | `comms_instagram_comment_hide` | A done [comment.hide]: `POST /{comment-id}?hide=` |
 | `comms_instagram_comments_enabled_set` | A done [media.comments_toggle]: `POST /{media-id}?comment_enabled=` |
 | `comms_instagram_comment_delete` | A done [comment.delete]: `DELETE /{comment-id}` |
 | `comms_instagram_message_send` | A done [message.reply]: `POST /{ig-id}/messages` (inside the 24-hour window, read live first) |
 
+## Pinterest (proposed A50)
+
+Pinterest REST API v5 (`api.pinterest.com`, `docs/pinterest-spec-v0.1.md`). One actor, `pinterest`, addressed by account (`pna_`), never by group, so these rows have their own column. Coverage includes `tests/runtime/test_pinterest_reads.py`, `tests/runtime/test_pinterest_writes.py` and `tests/runtime/test_pinterest_audit.py`.
+
+| Tool | pinterest |
+|---|---|
+| `comms_pinterest_whoami` / `comms_pinterest_profile_get` | A done [profile.read]: `GET /v5/user_account` |
+| `comms_pinterest_board_list` | A done [board.list]: `GET /v5/boards` |
+| `comms_pinterest_board_get` | A done [board.get]: `GET /v5/boards/{board_id}` |
+| `comms_pinterest_board_pins` / `comms_pinterest_pin_list` | A done [pin.list]: `GET /v5/boards/{board_id}/pins`, `GET /v5/pins` |
+| `comms_pinterest_pin_get` | A done [pin.get]: `GET /v5/pins/{pin_id}` |
+| `comms_pinterest_pin_analytics` / `comms_pinterest_account_analytics` | A done [insights.read]: `GET /v5/pins/{pin_id}/analytics`, `GET /v5/user_account/analytics` |
+| `comms_pinterest_media_status` | A done [media.status_read]: `GET /v5/media/{media_id}` |
+| `comms_pinterest_publish_quota` / `comms_pinterest_pin_preview` | A done [publishing.quota_read]: the rolling 24-hour budget counts successful and uncertain creates plus in-flight reservations for this account. A video preview also checks `GET /v5/media/{media_id}` |
+| `comms_pinterest_board_create` | A done [board.create]: `POST /v5/boards` |
+| `comms_pinterest_video_upload` | A done [media.upload]: `POST /v5/media`, then one multipart POST to the signed upload URL. After an ambiguous response, check `GET /v5/media/{media_id}` once without repeating the upload |
+| `comms_pinterest_pin_create` | A done [pin.create]: (`GET /v5/media/{media_id}` for a video,) `POST /v5/pins` (a `pnp_` and a publication row) |
+| `comms_pinterest_pin_update` | A done [pin.update]: `PATCH /v5/pins/{pin_id}` |
+| `comms_pinterest_pin_delete` | A done [pin.delete]: `DELETE /v5/pins/{pin_id}` |
+
 ## Local tools (no provider actor)
 
-`comms_capability_list`, `comms_group_list`, `comms_group_get`, every `comms_campaign_*`, `comms_location_*` and `comms_audience_*` tool, `comms_admin_identity_inspect`, the `comms_directory_*` tools G2–G4 add, `comms_location_member_*`, `comms_media_stage_*` (staging a file in memory, G8), and `comms_instagram_account_list` (the configured accounts, proposed A49). These read or write `comms.db` only. A campaign's delivery goes through the transports' delivery adapters, not these tools.
+`comms_capability_list`, `comms_group_list`, `comms_group_get`, every `comms_campaign_*`, `comms_location_*` and `comms_audience_*` tool, `comms_admin_identity_inspect`, the `comms_directory_*` tools G2–G4 add, `comms_location_member_*`, `comms_media_stage_*` (staging a file in memory, G8), `comms_instagram_account_list` (the configured accounts, proposed A49), and `comms_pinterest_account_list` (proposed A50). These read or write `comms.db` only. A campaign's delivery goes through the transports' delivery adapters, not these tools.
 
 ## Checked against the 2026 developer docs (2026-09-26)
 

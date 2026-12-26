@@ -5,6 +5,10 @@ details are readable only for the 20 most recent messages, one call each, so the
 sequentially at the Conversations API's 2 calls per second per account. The window is computed
 from the counterpart's latest message: inside 24 hours a reply is allowed; the 7-day
 Click-to-Direct window is not visible without webhooks, so it is treated as closed (D-I8) ℹ️.
+
+Only the message fields Meta documents for this API are read (``id``, ``created_time``,
+``from``, ``to``, ``message``), so a share, attachment or story reply without text is only
+known to be ``non_text``.
 """
 
 from __future__ import annotations
@@ -14,9 +18,10 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 from comms.core.errors import CommsError
+from comms.core.turn import provider_io
 from comms.transports.instagram import store
 from comms.transports.instagram.accounts import AccountRuntime
 from comms.transports.instagram.classify import graph_read
@@ -26,15 +31,18 @@ _THREAD = re.compile(r"\A[A-Za-z0-9_=-]{16,512}\Z")
 
 __all__ = [
     "MAX_DETAILS",
+    "PRIVATE_REPLY_WINDOW",
     "WINDOW",
     "Throttle",
     "conversation_id",
     "conversation_items",
+    "instant",
     "message_items",
-    "window_open",
+    "window_state",
 ]
 
 WINDOW = timedelta(hours=24)
+PRIVATE_REPLY_WINDOW = timedelta(days=7)  # Meta: one private reply, within 7 days of the comment
 MAX_DETAILS = 20  # Meta: details for the 20 most recent messages only
 _MESSAGE_FIELDS = "id,created_time,from,to,message"
 
@@ -49,13 +57,13 @@ class Throttle:
         self._lock = threading.Lock()
 
     def wait(self, account: str) -> None:
-        with self._lock:
+        with self._lock:  # take the next slot, then wait for it without the lock
             now = self._monotonic()
-            due = self._last.get(account, now - self._gap) + self._gap
-            if due > now:
+            due = max(now, self._last.get(account, now - self._gap) + self._gap)
+            self._last[account] = due
+        if due > now:
+            with provider_io():
                 self._sleep(due - now)
-                now = due
-            self._last[account] = now
 
 
 def _participants(raw: Mapping[str, Any]) -> list[Mapping[str, Any]]:
@@ -64,35 +72,42 @@ def _participants(raw: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     return [p for p in (data or []) if isinstance(p, dict)]
 
 
-def _counterpart(raw: Mapping[str, Any], runtime: AccountRuntime, own: str) -> Mapping[str, Any]:
+def _counterpart(raw: Mapping[str, Any], runtime: AccountRuntime, own: str) -> str | None:
+    """The one other participant's numeric id; ``None`` for a thread that is not one person."""
     others = [
         p for p in _participants(raw)
         if str(p.get("id")) != runtime.user_id and p.get("username") != own
     ]  # fmt: skip
     if len(others) != 1:
-        raise CommsError("PROVIDER_UNAVAILABLE")  # groups are unsupported: one counterpart
-    return others[0]
+        return None  # groups are unsupported: one counterpart
+    try:
+        return provider_id(others[0].get("id"))
+    except CommsError:
+        return None
 
 
 def conversation_items(
     conn: Any, runtime: AccountRuntime, data: list[Any], own: str, *, now: datetime
-) -> list[dict[str, Any]]:
-    items = []
+) -> tuple[list[dict[str, Any]], int]:
+    """The page's conversations, and how many threads could not be read and were skipped."""
+    found: list[tuple[Mapping[str, Any], str]] = []
     for raw in data:
-        if not isinstance(raw, dict):
-            continue
-        other = _counterpart(raw, runtime, own)
-        person = store.object_ref(
-            conn, runtime.account_id, "person", provider_id(other.get("id")), now=now
-        )
+        if isinstance(raw, dict) and (ident := _counterpart(raw, runtime, own)) is not None:
+            found.append((raw, ident))
+    refs = store.object_refs(
+        conn, runtime.account_id, "person", [ident for _raw, ident in found], now=now
+    )
+    items = []
+    for person, (raw, ident) in zip(refs, found, strict=True):
+        name = next(p.get("username") for p in _participants(raw) if str(p.get("id")) == ident)
         items.append(
             {
                 "person": person,
                 "updated_time": clean(raw.get("updated_time"), 32),
-                "untrusted": {"username": clean(other.get("username"), 64)},
+                "untrusted": {"username": clean(name, 64)},
             }
         )
-    return items
+    return items, len(data) - len(items)
 
 
 def conversation_id(runtime: AccountRuntime, igsid: str, throttle: Throttle) -> str:
@@ -112,47 +127,84 @@ def conversation_id(runtime: AccountRuntime, igsid: str, throttle: Throttle) -> 
     return ident
 
 
-def message_items(
-    runtime: AccountRuntime, conversation: str, igsid: str, limit: int, throttle: Throttle
-) -> list[dict[str, Any]]:
-    """The ``limit`` most recent messages, newest first: ``at``, ``direction`` and the text."""
+def _listing(
+    runtime: AccountRuntime, conversation: str, throttle: Throttle
+) -> list[tuple[str, Any]]:
+    """``(message id, listed created_time)``, newest first, at most ``MAX_DETAILS``."""
     throttle.wait(runtime.ref)
     body = graph_read(lambda: runtime.api.get(conversation, params={"fields": "messages"}))
     block = body.get("messages")
     listed = block.get("data") if isinstance(block, dict) else None
-    items = []
-    for entry in (listed or [])[: min(limit, MAX_DETAILS)]:
+    found = []
+    for entry in (listed or [])[:MAX_DETAILS]:
         if not isinstance(entry, dict):
             continue
         message = entry.get("id")
-        if not isinstance(message, str) or not _THREAD.match(message):
-            continue
-        throttle.wait(runtime.ref)
-        detail = graph_read(_detail(runtime, message))
-        raw_sender = detail.get("from")
-        sender: Mapping[str, Any] = raw_sender if isinstance(raw_sender, dict) else {}
-        items.append(
-            {
-                "at": clean(detail.get("created_time"), 32),
-                "direction": "in" if str(sender.get("id")) == igsid else "out",
-                "untrusted_text": clean(detail.get("message"), 1000),
-            }
-        )
-    return items
+        if isinstance(message, str) and _THREAD.match(message):
+            found.append((message, entry.get("created_time")))
+    return found
+
+
+def _message(
+    runtime: AccountRuntime, message: str, igsid: str, throttle: Throttle
+) -> dict[str, Any]:
+    throttle.wait(runtime.ref)
+    detail = graph_read(_detail(runtime, message))
+    raw_sender = detail.get("from")
+    sender = raw_sender.get("id") if isinstance(raw_sender, dict) else None
+    direction = "unknown" if sender is None else "in" if str(sender) == igsid else "out"
+    text = clean(detail.get("message"), 1000)
+    return {
+        "at": clean(detail.get("created_time"), 32),
+        "direction": direction,
+        "kind": "text" if text else "non_text",
+        "untrusted_text": text,
+    }
+
+
+def message_items(
+    runtime: AccountRuntime, conversation: str, igsid: str, limit: int, throttle: Throttle
+) -> list[dict[str, Any]]:
+    """The ``limit`` most recent messages, newest first."""
+    listed = _listing(runtime, conversation, throttle)[:limit]
+    return [_message(runtime, message, igsid, throttle) for message, _at in listed]
 
 
 def _detail(runtime: AccountRuntime, message: str) -> Callable[[], Any]:
     return lambda: runtime.api.get(message, params={"fields": _MESSAGE_FIELDS})
 
 
-def window_open(items: list[dict[str, Any]], now: datetime) -> bool:
-    """Whether the counterpart wrote within 24 hours (their latest inbound message)."""
-    for item in items:
-        if item["direction"] != "in" or not isinstance(item["at"], str):
-            continue
-        try:
-            at = datetime.strptime(item["at"], "%Y-%m-%dT%H:%M:%S%z")
-        except ValueError:
-            continue
-        return now - at < WINDOW
-    return False
+def instant(value: Any) -> datetime | None:
+    """A Graph timestamp, or None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%S%z")
+    except ValueError:
+        return None
+    return parsed
+
+
+def window_state(
+    runtime: AccountRuntime, conversation: str, igsid: str, now: datetime, throttle: Throttle
+) -> Literal["open", "closed", "unknown"]:
+    """Whether the counterpart wrote within 24 hours, newest message first, stopping at their
+    first message or the first one 24 hours old. ``unknown`` when that cannot be told: all
+    ``MAX_DETAILS`` readable messages are recent and not theirs, or a recent one names no
+    sender or time."""
+    listed = _listing(runtime, conversation, throttle)
+    unsure = False
+    for message, listed_at in listed:
+        at = instant(listed_at)
+        if at is not None and now - at >= WINDOW:
+            break  # no need to read it
+        item = _message(runtime, message, igsid, throttle)
+        at = instant(item["at"])
+        if at is not None and now - at >= WINDOW:
+            break
+        if item["direction"] == "in" and at is not None:
+            return "open"
+        unsure = unsure or at is None or item["direction"] != "out"
+    else:
+        unsure = unsure or len(listed) >= MAX_DETAILS
+    return "unknown" if unsure else "closed"
