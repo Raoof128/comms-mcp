@@ -6,6 +6,7 @@ from datetime import timedelta
 import pytest
 import sqlcipher3
 
+from comms.core.audit.integrity import clear_degraded, latch_degraded
 from comms.core.campaigns import directory as d
 from comms.core.delivery import freeze
 from comms.core.delivery.engine import CRASH_POINTS, Engine, EngineCrash, ExecutorLease
@@ -76,6 +77,28 @@ def test_happy_path_on_both_transports(conn, tx, lease):
     assert report.claimed == 2 and dict(report.outcomes) == {"ACCEPTED": 2}
     assert campaign_state(conn, cmp) == ("COMPLETE", "SENT")
     assert [a[3] for a in attempts(conn)] == ["telegram-msg-1", "whatsapp-msg-1"]
+
+
+def test_degradation_during_delivery_pauses_before_the_next_revalidation(conn, tx, lease):
+    r1, _ = person(conn, phone=P1)
+    r2, _ = person(conn, phone=P2)
+    cmp = sent_campaign(conn, tx, {"recipients": [r1, r2]})
+    wa = tx["whatsapp"]
+    wa.on_deliver = lambda _: latch_degraded(conn, reason="UPDATE_CONSUME_FAILURE", now=NOW)
+    # Revalidating during the pause would permanently skip the second job.
+    wa.script[P2] = [("window_closes_at", NOW)]
+    report = engine(conn, tx).execute(lease, cmp)
+    assert report.claimed == 1 and report.outcomes == {"ACCEPTED": 1}
+    assert wa.sent == [P1]
+    assert attempts(conn) == [(1, fx.T0, "ACCEPTED", "whatsapp-msg-1")]
+    assert job_states(conn, cmp) == {P1: "ACCEPTED", P2: "PENDING"}
+
+    wa.on_deliver = None
+    wa.script.clear()
+    clear_degraded(conn, now=NOW)
+    engine(conn, tx).execute(lease, cmp)
+    assert wa.sent == [P1, P2]
+    assert campaign_state(conn, cmp) == ("COMPLETE", "SENT")
 
 
 @pytest.mark.parametrize("failing", ["telegram", "whatsapp"])

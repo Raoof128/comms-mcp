@@ -107,15 +107,25 @@ class Workers:
     ) -> None:
         self._conn, self.loops, self._clock, self._lanes = conn, loops, clock, lanes
 
-    async def _step(self, loop: Loop) -> None:
+    async def _step(self, loop: Loop, stop: asyncio.Event) -> bool:
+        """Return whether this step ran, so a paused loop can resume promptly."""
         if self._lanes is None or loop.lane == "loop":
             result = loop.step()
             if inspect.isawaitable(result):  # e.g. the bot's long poll, waiting off the loop
                 await result
-        elif loop.lane == "exclusive":
-            await self._lanes.exclusive(loop.step)
-        else:
-            await self._lanes.run(loop.step, read_only=loop.lane == "read")
+            return True
+
+        def run_if_current() -> bool:
+            # Waiting for the lane can span an adapter reload or a failed audit. Check
+            # again while holding the database turn, before invoking the old adapters.
+            if stop.is_set() or (loop.effects and is_degraded(self._conn)):
+                return False
+            loop.step()
+            return True
+
+        if loop.lane == "exclusive":
+            return await self._lanes.exclusive(run_if_current)
+        return await self._lanes.run(run_if_current, read_only=loop.lane == "read")
 
     async def _run(self, loop: Loop, stop: asyncio.Event) -> None:
         period = loop.every
@@ -131,7 +141,8 @@ class Workers:
                     await asyncio.wait_for(stop.wait(), timeout=min(loop.every, PAUSE_CHECK_S))
                 continue
             try:
-                await self._step(loop)
+                if not await self._step(loop, stop):
+                    continue
             except RECOVERABLE:
                 _logger.warning("worker_failed name=%s class=recoverable", loop.name)
                 period = min(period * 2, MAX_BACKOFF_S)
@@ -169,6 +180,8 @@ def _deliver_sending(conn: Any, engine: Engine, lease: ExecutorLease) -> None:
         )
     ]
     for cmp in sending:
+        if is_degraded(conn):
+            break  # the previous campaign may have paused while waiting for a provider
         engine.execute(lease, cmp)
 
 

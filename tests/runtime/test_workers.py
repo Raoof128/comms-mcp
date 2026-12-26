@@ -286,3 +286,32 @@ async def test_deferred_refresh_runs_after_the_deadline(conn):
     workers = Workers(conn, (loop,), clock=lambda: NOW)
     await _run_until(workers, lambda: refresh.calls)
     assert refresh.calls == 1 and time.monotonic() >= loop.not_before
+
+
+@pytest.mark.parametrize("lane", ["write", "exclusive", "read"])
+@pytest.mark.parametrize("transition", ["reload", "degraded"])
+async def test_a_queued_step_rechecks_permission_when_its_lane_opens(conn, lane, transition):
+    from comms.core.audit.integrity import latch_degraded
+
+    stop = asyncio.Event()
+    effect = Script()
+    loop = Loop("queued", effect, 60, lane != "read", lane)
+    entered = []
+
+    async def acquire(callback, *, read_only=None):
+        # Simulate a reload or an audit failure while the worker waits behind another call.
+        entered.append(read_only)
+        if transition == "reload":
+            stop.set()
+        else:
+            latch_degraded(conn, reason="WORKER_SAFETY_FAILURE", now=NOW)
+        try:
+            return callback()
+        finally:
+            stop.set()
+
+    lanes = SimpleNamespace(run=acquire, exclusive=acquire)
+    workers = Workers(conn, (loop,), clock=lambda: NOW, lanes=lanes)
+    await asyncio.wait_for(workers.run(stop), 2)
+    assert entered == [{"exclusive": None, "read": True, "write": False}[lane]]
+    assert effect.calls == int(transition == "degraded" and lane == "read")
