@@ -1,7 +1,7 @@
 """The Pinterest section of ``comms.json`` (proposed A50, section 4.3): non-secret, no identity.
 
-``{"app_id": "1234567", "redirect_uri": "https://…", "default": "sarabi", "daily_pin_budget": 50,
-   "accounts": {"sarabi": {"label": "Sarabi's Fine Rugs", "writes": true, "sandbox": false}}}``
+``{"app_id": "1234567", "redirect_uri": "https://…", "default": "studio", "daily_pin_budget": 50,
+   "accounts": {"studio": {"label": "Example Studio", "writes": true, "sandbox": false}}}``
 
 ``writes`` is a per-account ceiling: a refused write never reaches Pinterest. ``sandbox`` pins the
 account to Pinterest's sandbox host. An alias follows ``comms.core.keys.purposes.instagram_alias``

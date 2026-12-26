@@ -4,7 +4,7 @@
 
 **Goal:** one more comms actor, `pinterest`, serving 18 `comms_pinterest_*` tools over the existing daemon, proxy, executor, secret store and audit chain, so the owner's AI assistant can read boards, Pins and analytics, and publish image, carousel and video Pins to the owner's Pinterest business accounts, with every write audited.
 
-**Spec:** `docs/pinterest-spec-v0.1.md` (revision 1, proposed amendment A50). Section 12 lists every code change; this plan sequences them. The spec wins over this plan; a contradiction stops the task and is recorded as a ruling (A39).
+**Spec:** `docs/pinterest-spec-v0.1.md` (revision 2, proposed amendment A50). Section 12 lists every code change; this plan sequences them. The spec wins over this plan; a contradiction stops the task and is recorded as a ruling (A39).
 
 **Architecture:** the Instagram actor's (A49), file for file: a transport package `src/comms/transports/pinterest/`, one service `src/comms/runtime/pinterest.py`, one catalog module `src/comms/mcp/tools/pinterest.py`, one operator module `src/comms/runtime/operator/pinterest.py`. No executor, recovery, relay or proxy change.
 
@@ -12,7 +12,7 @@
 
 - **Branch:** `comms-pinterest`. Merge, push and the ruling R-PN0 only with the owner's approval.
 - **Commits** only when the full gate (`CLAUDE.md` Verify) is green.
-- **Secrets.** An authorization code reaches `comms transport pinterest account add` only at the hidden prompt. Never commit, log or print a token, a code, the app secret or an upload parameter. Tests use fake tokens of the documented shape (`pina…`, `pinr…`).
+- **Secrets.** The entire redirect URL reaches `account add` or `account reauth` only at the hidden prompt. Never commit, log or print a token, a code, the app secret or an upload parameter. Tests use fake tokens of the documented shape (`pina…`, `pinr…`).
 - **Fail closed.** `UNKNOWN` is never `AVAILABLE`; a rejected proof leaves the working slot active; a classifier miss is `OUTCOME_UNKNOWN`.
 - **One copy of each rule.** `public_url` stays in `transports/instagram/urls.py` and is imported; the alias grammar in `core/keys/purposes.py`; the status table in `classify.py`; the metric tables in `core/providers/pinterest_analytics.py`.
 - **Every call fits 30 s.** No tool sleeps or polls. At most three network calls per tool (D-P13).
@@ -37,7 +37,7 @@
 
 ### Task PN-1: The actor exists
 Spec sections 3, 4, 12 items 1 to 3, 5 (settings, adapters, operator), 6 (http, upload, config, store, accounts, capability, doctor).
-- Enums, prefixes, purposes, audit actor and event, migration v12, settings, `PinterestApi`, `upload.py`, accounts and the lazy identity check, capability, doctor findings, the operator commands (`auth-url`, `account add|list|remove`, `token refresh`, `doctor`), the app-secret proof.
+- Enums, prefixes, purposes, audit actor and event, migration v12, settings, `PinterestApi`, `upload.py`, accounts and the lazy identity check, capability, doctor findings, the operator commands (`auth-url`, `account add|reauth|list|remove`, `token refresh`, `doctor`), the app-secret proof.
 - Tests: `tests/transports/pinterest/{fakes,test_http,test_upload,test_config_purposes,test_store,test_capability}.py`, `tests/runtime/operator/test_pinterest_accounts.py`, `tests/core/providers/test_protocols.py` (`_pinterest_ids`), `test_semantics.py`, `tests/core/keys/test_purposes.py`.
 
 ### Task PN-2: Reads
@@ -56,8 +56,8 @@ Spec section 11.
 
 ### Task PN-5: Owner steps (not for the agent)
 - Create the Pinterest app (business account), request Trial access, register the redirect URI, set the app secret: `comms credential set pinterest-app-secret`.
-- `comms transport pinterest auth-url sarabi`, sign in, `comms transport pinterest account add sarabi` with the code at the hidden prompt; `comms transport pinterest doctor`.
+- `comms transport pinterest auth-url studio`, sign in, `comms transport pinterest account add studio` with the entire redirect URL at the hidden prompt; `comms transport pinterest doctor`.
 - Run GP-1 to GP-7 per the runbook; request Standard access with the OAuth demo; ruling R-PN0.
 
 ## Not in this plan
-Ads, catalogs, board sections, secret boards, saves of others' Pins, search, automatic refresh in the daemon, videos over 16 MiB, webhooks (spec D-P10).
+Ads, catalogs, board sections, secret boards, saves of others' Pins, search, videos over 16 MiB, webhooks (spec D-P10).

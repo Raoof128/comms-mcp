@@ -44,6 +44,7 @@ __all__ = [
     "TokenRefused",
     "authorize_url",
     "exchange_token",
+    "valid_token",
 ]
 
 PINTEREST_ORIGIN = "https://api.pinterest.com"
@@ -70,7 +71,7 @@ RESOURCES: Mapping[str, bool] = {
     "media": False,
     "media/{id}": True,
 }
-_TIMEOUT = 15.0  # D-P13: at most three calls inside the proxy's 30 s
+_TIMEOUT = 15.0  # D-P13: per phase of one call (connect, write, read), as httpx counts it
 
 
 @dataclass(frozen=True)
@@ -97,11 +98,16 @@ class TokenRefused(Exception):
     messages; never a code, a token or Pinterest's text."""
 
 
+def valid_token(value: bytes) -> bool:
+    """Apply the same token grammar at credential entry and on the wire."""
+    return value.isascii() and _TOKEN.fullmatch(value.decode("ascii")) is not None
+
+
 def _number(value: str | None) -> int | None:
     if value is None:
         return None
     head = value.split(",", 1)[0].strip()  # ``100, 100;w=1, 1000;w=60``: the first number
-    return int(head) if head.isdigit() and len(head) <= 12 else None
+    return int(head) if head.isascii() and head.isdigit() and len(head) <= 12 else None
 
 
 def authorize_url(app_id: str, redirect_uri: str, state: str) -> str:
@@ -146,24 +152,20 @@ def exchange_token(
         form.update(grant_type="authorization_code", code=code, redirect_uri=redirect_uri)
     else:
         assert refresh_token is not None
-        try:
-            refresh = refresh_token.decode("ascii")
-        except UnicodeDecodeError:
-            refresh = ""
-        if not _TOKEN.match(refresh):
+        if not valid_token(refresh_token):
             raise GraphRefused("the refresh token is malformed")
-        form.update(grant_type="refresh_token", refresh_token=refresh)
+        form.update(grant_type="refresh_token", refresh_token=refresh_token.decode("ascii"))
     basic = base64.b64encode(f"{app_id}:{secret}".encode("ascii")).decode("ascii")
     origin = SANDBOX_ORIGIN if sandbox else PINTEREST_ORIGIN
     client = pinned_client(origin, timeout=timeout, transport=transport)
     try:
-        response = _request(
+        response = _send(
             client, "POST", f"{origin}{_V5}/oauth/token", data=form,
             headers={"Authorization": f"Basic {basic}"},
         )  # fmt: skip
     finally:
         client.close()
-    return _grant(response)
+    return _grant(_answer(response))
 
 
 def _grant(response: GraphResponse) -> TokenGrant:
@@ -195,35 +197,25 @@ def _grant(response: GraphResponse) -> TokenGrant:
     )
 
 
-def _request(
-    client: httpx.Client,
-    method: str,
-    url: str,
-    *,
-    params: Mapping[str, str] | None = None,
-    body: Mapping[str, Any] | None = None,
-    data: Mapping[str, str] | None = None,
-    headers: Mapping[str, str],
-) -> GraphResponse:
-    stage: Literal["not_sent", "ambiguous"] | None = None
+def _send(
+    client: httpx.Client, method: str, url: str, *, headers: Mapping[str, str], **parts: Any
+) -> httpx.Response:
+    """One request; ``GraphTransportError`` when nothing answered (no chained httpx error)."""
+    stage: Literal["not_sent", "ambiguous"]
     try:
-        response = client.request(
-            method,
-            url,
-            params=dict(params or {}),
-            json=dict(body) if body is not None else None,
-            data=dict(data) if data is not None else None,
-            headers=dict(headers),
-        )
+        return client.request(method, url, headers=dict(headers), **parts)
     except (httpx.ConnectError, httpx.ConnectTimeout):
         stage = "not_sent"
     except httpx.HTTPError:
         stage = "ambiguous"
-    if stage is not None:
-        raise GraphTransportError(stage)  # outside the handler: no chained error
+    raise GraphTransportError(stage)  # outside the handlers: no chained error
+
+
+def _answer(response: httpx.Response) -> GraphResponse:
+    """The status and the JSON object; an empty body (a 204) is an empty object."""
     try:
-        envelope = json.loads(response.content)
-    except ValueError:
+        envelope = json.loads(response.content) if response.content else {}
+    except (ValueError, RecursionError):
         envelope = None
     return GraphResponse(response.status_code, envelope if isinstance(envelope, dict) else None)
 
@@ -239,13 +231,10 @@ class PinterestApi:
         timeout: float = _TIMEOUT,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
-        try:
-            token = secrets.get(purpose, version).decode("ascii")
-        except UnicodeDecodeError:
-            token = ""
-        if not _TOKEN.match(token):
+        token = secrets.get(purpose, version)
+        if not valid_token(token):
             raise GraphRefused("the access token is malformed")
-        self._token = token
+        self._token = token.decode("ascii")
         self.origin = SANDBOX_ORIGIN if sandbox else PINTEREST_ORIGIN
         self.sandbox = sandbox
         self._client = pinned_client(self.origin, timeout=timeout, transport=transport)
@@ -300,28 +289,14 @@ class PinterestApi:
         query = dict(params or {})
         if any(not _PARAM.match(k) or k == "access_token" for k in query):
             raise ValueError("pinterest parameter refused")  # a token never rides in the URL
-        stage: Literal["not_sent", "ambiguous"] | None = None
-        try:
-            response = self._client.request(
-                method,
-                f"{self.origin}{path}",
-                params=query,
-                json=dict(body) if body is not None else None,
-                headers={"Authorization": f"Bearer {self._token}"},
-            )
-        except (httpx.ConnectError, httpx.ConnectTimeout):
-            stage = "not_sent"
-        except httpx.HTTPError:
-            stage = "ambiguous"
-        if stage is not None:
-            raise GraphTransportError(stage)
+        response = _send(
+            self._client, method, f"{self.origin}{path}", params=query,
+            json=dict(body) if body is not None else None,
+            headers={"Authorization": f"Bearer {self._token}"},
+        )  # fmt: skip
         self.last_rate_limit = RateLimit(
             _number(response.headers.get("x-ratelimit-limit")),
             _number(response.headers.get("x-ratelimit-remaining")),
             _number(response.headers.get("x-ratelimit-reset")),
         )
-        try:
-            envelope = json.loads(response.content) if response.content else {}
-        except ValueError:
-            envelope = None
-        return GraphResponse(response.status_code, envelope if isinstance(envelope, dict) else None)
+        return _answer(response)

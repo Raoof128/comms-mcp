@@ -623,6 +623,7 @@ class _Facades:
         """Proposed A50 (D-P8): the staged file is taken only once the account and its ceiling
         are known to the service (a refused call leaves the upload usable)."""
         service = self.pinterest()
+        service.writable(a.get("account"), Capability.MEDIA_UPLOAD)
         data, mime = self.staged.take(client.client_ref, a["upload"], a["request_id"])
         return service.video_upload(client.client_ref, a, data, mime)
 

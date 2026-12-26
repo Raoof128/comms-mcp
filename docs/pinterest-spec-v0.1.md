@@ -1,6 +1,6 @@
 # Pinterest for comms: specification v0.1 (proposed amendment A50)
 
-**Status:** Proposed, revision 1, 2 November 2026 (Australia/Sydney). Not yet adopted: `docs/comms-spec-v0.3.md` is unchanged and stays pinned until ruling R-PN0 appends A50 and re-pins it, as A45 to A49 were added. The Instagram actor (A49, `docs/instagram-spec-v0.6.md`) is the blueprint: one more actor on the existing surface, no new server, no new dependency.
+**Status:** Proposed, revision 2, 26 December 2026 (Australia/Sydney). Not yet adopted: `docs/comms-spec-v0.3.md` is unchanged and stays pinned until ruling R-PN0 appends A50 and re-pins it, as A45 to A49 were added. The Instagram actor (A49, `docs/instagram-spec-v0.6.md`) is the blueprint: one more actor on the existing surface, no new server, no new dependency.
 **Owner:** Raouf.
 **Plan:** `docs/superpowers/plans/2026-11-02-comms-pinterest.md`.
 **Stack:** Python 3.12, `uv`, the comms daemon, `mcp` 2.2.0, `httpx` through `pinned_client` and `suffix_pinned_client`.
@@ -21,16 +21,16 @@ comms D4: `comms mcp` is the single AI surface. Pinterest announced its own MCP 
 | D-P1 | **Pinterest is a comms actor**, `pinterest`, with transport `pinterest`. `ADAPTER_CONTRACTS` gains `"pinterest": {capability, admin}` (an amendment to A18's list). No context source: Pinterest reads are served by their own tools, as Instagram's are (R-IG2). |
 | D-P2 | **API v5 only**, `https://api.pinterest.com/v5/…` ✅, pinned in code. An account marked `sandbox` in `comms.json` is pinned to `https://api-sandbox.pinterest.com` ✅ instead; Sandbox cannot make video Pins ✅. The deprecated v3 and the `client_credentials` grant are never used. |
 | D-P3 | **No ceremony (D5).** `comms_pinterest_pin_preview` is read-only and returns exactly what a `pin_create` would do. `pin_create`, `pin_delete` and `board_create` carry `requires_user_interaction` (public or irreversible), so Claude Code prompts on every call. Comms authority stays `owner_full_admin`. |
-| D-P4 | **OAuth 2.0 authorization code, continuous refresh.** The owner opens the authorization URL (`comms transport pinterest auth-url <alias>` prints it), signs in, and types the returned `code` at the hidden prompt of `comms transport pinterest account add <alias>`. The daemon exchanges it at `POST /v5/oauth/token` with `Authorization: Basic base64(app_id:app_secret)` ✅ and keeps **two staged secrets per account**: `pinterest-access-token.<alias>` (30 days ✅) and `pinterest-refresh-token.<alias>` (60 days, refreshable indefinitely ✅). The app secret is the static purpose `pinterest-app-secret`; the app id and redirect URI are non-secret settings in `comms.json`. |
+| D-P4 | **OAuth 2.0 authorization code, continuous refresh.** The owner opens the authorization URL (`comms transport pinterest auth-url <alias>` prints it), signs in, and pastes the full redirect URL at the hidden prompt of `comms transport pinterest account add <alias>`. The daemon checks the registered destination and a single-use state bound to the alias and valid for 15 minutes. The daemon exchanges it at `POST /v5/oauth/token` with `Authorization: Basic base64(app_id:app_secret)` ✅ and keeps **two staged secrets per account**: `pinterest-access-token.<alias>` (30 days ✅) and `pinterest-refresh-token.<alias>` (60 days, refreshable indefinitely ✅). The app secret is the static purpose `pinterest-app-secret`; the app id and redirect URI are non-secret settings in `comms.json`. |
 | D-P5 | **Accounts are refs.** An account is `pna_`. Its Pinterest user id is an identity inside SQLCipher `comms.db`, read only through `comms_admin_identity_inspect` (A44, A45). Reads resolve `account` by alias, else `pinterest.default`. **Writes require `account`**, and every result echoes the live `username` under `untrusted`. |
 | D-P6 | **Egress.** `PinterestApi` pins one origin per account through `pinned_client`; the token travels only in `Authorization: Bearer`. A video's bytes go once to the `upload_url` Pinterest returns (`pinterest-media-upload.s3-accelerate.amazonaws.com` ✅ in the reference), through `suffix_pinned_client(("amazonaws.com",))`, with **no** Authorization header ✅ (🧪 GP-4 pins the real host). A Pin's image URL and link the model supplies are validated syntactically (`transports/instagram/urls.py`'s `public_url`, one copy) and passed to Pinterest, which fetches the image; comms never fetches them (A26). |
-| D-P7 | **Publishing is one CREATE per Pin on the `pnp_` ledger**, with a comms-side ceiling. Pinterest creates a Pin in one call (`POST /v5/pins` ✅, no container). comms records every Pin it created (`pinterest_publications`) and refuses a create once the account made `daily_pin_budget` Pins in the rolling 24 hours (default 50; ℹ️ comms' own ceiling against a runaway agent, below Pinterest's Trial `org_write` 300 a day ✅). A video Pin names a `pnv_` whose upload comms made and whose status it reads once (`GET /v5/media/{id}` ✅) before creating the Pin: not `succeeded` is `FAILED MEDIA_NOT_READY` (or `MEDIA_FAILED`), nothing sent. |
+| D-P7 | **Publishing is one CREATE per Pin on the `pnp_` ledger**, with a comms-side ceiling. Pinterest creates a Pin in one call (`POST /v5/pins` ✅, no container). comms records every Pin it created (`pinterest_publications`) and refuses a create once the account reaches `daily_pin_budget` in a rolling 24 hours, including any creates that may have succeeded (default 50; ℹ️ comms' own ceiling against a runaway agent, below Pinterest's Trial `org_write` 300 a day ✅). A video Pin names a `pnv_` whose upload comms made and whose status it reads once (`GET /v5/media/{id}` ✅) before creating the Pin: not `succeeded` is `FAILED MEDIA_NOT_READY` (or `MEDIA_FAILED`), nothing sent. |
 | D-P8 | **Video upload is one CREATE** (`comms_pinterest_video_upload`): register (`POST /v5/media {media_type: video}` ✅), then one multipart POST of the staged file to `upload_url` with every `upload_parameters` field ✅ (204 ✅). The bytes come from the existing memory-only staged upload (`upl_`, 16 MiB cap, G8/D3): a video over 16 MiB is out of v1. The `pnv_` ledger row is written as soon as Pinterest answers a `media_id` and the upload returns. The `upload_url` and its parameters are AWS-signed and short-lived: they are never stored or returned. |
 | D-P9 | **Analytics are reads with a closed metric set** from the OpenAPI description (`StandardPinMetricTypes`, `VideoPinMetricTypes`, the account's `QuerymetrictypesItems` ✅); dates are `YYYY-MM-DD`, at most 90 days back and 90 days wide ✅. Numbers only leave; `data_status` is passed as a closed enum. |
-| D-P10 | **Non-goals:** ads, catalogs, shopping and billing (other scopes, other tools); board sections, board edit and delete; saving another user's Pin; secret boards and Pins (`*_secret` scopes are never requested); follower and following lists; search; comments (Pinterest's API has no comment endpoint ✅); webhooks (Pinterest has none for organic content ✅); automatic token refresh in the daemon (v2; the doctor warns ten days ahead and `token refresh` is one command). |
+| D-P10 | **Non-goals:** ads, catalogs, shopping and billing (other scopes, other tools); board sections, board edit and delete; saving another user's Pin; secret boards and Pins (`*_secret` scopes are never requested); follower and following lists; search; comments (Pinterest's API has no comment endpoint ✅); webhooks (Pinterest has none for organic content ✅); videos over the staged upload limit. |
 | D-P11 | **Trial access** (Pinterest's first tier) makes Pins and boards visible only to their creator ✅; Standard access needs Pinterest's review with an OAuth video demo ✅. comms cannot tell the tiers apart from the API, so `comms_pinterest_whoami` says nothing about visibility; the runbook does. |
 | D-P12 | **`comms-spec-v0.3.md` is not edited by this proposal.** Adoption follows the A49 precedent: ruling R-PN0 in `docs/verification/comms-v0.3-rulings.md`, A50 appended, the spec re-pinned. |
-| D-P13 | **Every call fits 30 seconds.** No tool polls. An API call has one 15 s timeout; the one upload has one 25 s timeout and a 16 MiB body; a write makes at most three network calls (`video_upload`: register and upload; `pin_create` for a video: status, then create). |
+| D-P13 | **Bounded calls without polling.** HTTP timeouts apply per phase, 15 s for the API and 25 s for the upload (16 MiB maximum). A first identity check and the optional status check on an ambiguous upload can take the operation past the proxy’s 30 s timeout. Reuse the same request id after a disconnect. Never resend an uncertain write with a new id. |
 
 ## 2. Pinterest facts (checked)
 
@@ -98,24 +98,29 @@ src/comms/runtime/operator/pinterest.py  # the operator commands and PinterestOp
 ```json
 "pinterest": {
   "app_id": "1234567",
-  "redirect_uri": "https://raoof128.github.io/comms-mcp/pinterest/",
-  "default": "sarabi",
+  "redirect_uri": "https://example.com/pinterest/",
+  "default": "studio",
   "daily_pin_budget": 50,
   "accounts": {
-    "sarabi": {"label": "Sarabi's Fine Rugs", "writes": true, "sandbox": false}
+    "studio": {"label": "Example Studio", "writes": true, "sandbox": false}
   }
 }
 ```
 `app_id` is 1 to 32 digits; `redirect_uri` an `https` URL registered in the Pinterest app; `daily_pin_budget` 1 to 300; `writes` is the per-account ceiling (a refused write never reaches Pinterest); `sandbox` pins the account to the sandbox host.
 
 ### 4.4 Operator commands (A37, never tools)
-- `comms transport pinterest auth-url <alias>`: prints the authorization URL with the five scopes and a fresh `state`; no network.
-- `comms transport pinterest account add <alias>`: reads the authorization `code` at the hidden prompt (`_VALUE_FROM_STDIN`, as the Instagram token), exchanges it, proves the access token, stages both tokens (A13 rotation), records the `pna_` in one audited transaction (`admin.pinterest_account` `added`), reloads the adapters.
-- `comms transport pinterest account list|remove <alias>`; `comms transport pinterest token refresh --alias <alias> | --all` (the refreshed tokens are proved and rotated; the row's expiries move); `comms transport pinterest doctor` (live identity probe).
-- `comms credential set pinterest-app-secret` (the static credential path).
+
+- Store the app secret with `comms credential set pinterest-app-secret`.
+- `comms transport pinterest auth-url <alias>` creates a fresh sign-in for one alias. The daemon retains a digest of the state in memory. It expires after 15 minutes, on replacement, on account removal or on daemon restart.
+- At the hidden prompt of `comms transport pinterest account add <alias>`, paste the entire redirect URL. The configured destination and fixed query parameters must match. Exactly one nonempty code and state are required. A matching sign-in is consumed before the exchange. The daemon verifies the returned identity, rotates both credentials, audits registration and reloads the adapters.
+- For an existing registration, `account reauth <alias>` follows the same flow and must prove the registered identity. It keeps the account ref and all associated refs. Credential slots rotate separately. If storage fails between rotations, repeat reauthorization.
+- `account list` reports the registered and configured accounts. `account remove <alias>` revokes local credentials. `token refresh` takes one of `--alias <alias>`, `--all` and `--due`. Each account reports its own result. The daemon checks due accounts at startup and every six hours while running. Reloads preserve the next scheduled check.
+- `--due` selects configured accounts with fewer than ten days left on the access token (including expired access tokens) while the refresh token remains valid. On rotation, only replaced tokens change expiry. If the identity check is unavailable, keep the prior access token and save a new refresh token if supplied. A confirmed different identity rejects both candidates.
+- `comms doctor` checks local metadata for missing and expiring credentials. `comms transport pinterest doctor` also tests active identities and distinguishes rejection, mismatch and an unavailable probe. Never probe an alias absent from settings.
 
 ### 4.5 Per-call safety
-As Instagram's: the first use of an account in a daemon's lifetime calls `GET /v5/user_account` and compares `id`; a mismatch blocks the alias (`IDENTITY_MISMATCH`) until the operator re-adds it. The live `username` is echoed under `untrusted`, never stored.
+
+The first use of an account checks the registered user id. Both `whoami` and `profile_get` check it on every call. A rejected token loses its cached check. An identity mismatch blocks the account even if an earlier check completes late. Multi-step writes recheck the block before sending a file or creating a video Pin. The username is returned under `untrusted`.
 
 ## 5. Tool catalog (18 tools, `comms_pinterest_*`)
 
@@ -131,13 +136,13 @@ Every tool but `account_list` takes `account`. A page's `next_cursor` is a clien
 | `board_list` | `GET /boards?privacy=` | boards (`pnb_`, privacy, pin and follower counts; name and description untrusted), paged |
 | `board_get` | `GET /boards/{id}` | one board |
 | `board_pins` | `GET /boards/{id}/pins` | Pins on a board (`pnp_`), paged |
-| `pin_list` | `GET /pins` | the account's Pins, newest first, paged |
+| `pin_list` | `GET /pins` | the account's Pins, in provider order, paged |
 | `pin_get` | `GET /pins/{id}?pin_metrics=` | one Pin: `pnb_`, `created_at`, `creative_type`, `media_type`, `is_owner`; title, description, link, alt text untrusted; optional 90-day and lifetime metrics |
 | `pin_analytics` | `GET /pins/{id}/analytics` | summary, daily and lifetime metrics for a date range |
 | `account_analytics` | `GET /user_account/analytics` | the account's metrics for a date range |
 | `media_status` | `GET /media/{id}` | a `pnv_`'s status |
-| `publish_quota` | none | Pins created in the last 24 h against `daily_pin_budget`; the rate-limit remaining and reset last seen |
-| `pin_preview` | `GET /media/{id}` for a video | exactly what `pin_create` would make, policy and budget verdict, `preview_digest`; makes nothing |
+| `publish_quota` | none | successful and unresolved creates against the rolling `daily_pin_budget`; the rate-limit remaining and reset last seen |
+| `pin_preview` | `GET /media/{id}` for a video | formatted description, line and paragraph counts, spacing warning, policy and budget verdict, `preview_digest`; makes nothing |
 
 ### 5.2 Writes (5, `account` and `request_id`)
 
@@ -159,9 +164,10 @@ Semantics: `board.create`, `pin.create` and `media.upload` are `CREATE` (`none`,
 
 ## 6. Publishing behaviour
 
-- **Budget before Pinterest.** `pin_create` counts `pinterest_publications` in the last 24 h; at or over `daily_pin_budget` it answers `FAILED PIN_BUDGET` with nothing recorded at Pinterest. Pinterest's own answer is final (A25).
+- **Budget before Pinterest.** Count successful and unknown creates finished during the past 24 hours, plus in-flight reservations for that account. Use the publication ledger count as a floor. Refusals and request replays add no slots. The same rule applies to preview and quota. For a new `pin_create`, usage at or over `daily_pin_budget` returns `FAILED PIN_BUDGET` with nothing recorded at Pinterest. Pinterest's own answer is final (A25).
+- **Descriptions.** Pin, carousel item and board descriptions use the shared text layout function before validation and dispatch. A preview returns the normalized Pin description under `untrusted_text`, plus `description_lines`, `description_paragraphs` and `description_warning` (`NO_BLANK_LINES` for multiple lines in a single paragraph).
 - **Preview digest.** `pin_preview` returns `sha256("comms-pinterest-preview/v1\0" || JCS({tool, account, args}))`; a `pin_create` that echoes a `preview_digest` is refused (`INVALID_ARGUMENT`) when its arguments differ from the preview's.
-- **Video.** `pin_create` with `kind: video` reads the `pnv_`'s status once: `succeeded` proceeds; `registered` or `processing` is `FAILED MEDIA_NOT_READY` (call again later with a new `request_id`); `failed` is `FAILED MEDIA_FAILED`. The ledger row records the status seen.
+- **Video.** `pin_create` with `kind: video` reads the `pnv_`'s status once: `succeeded` proceeds; `registered` or `processing` is `FAILED MEDIA_NOT_READY` (call again later with a new `request_id`); `failed` is `FAILED MEDIA_FAILED`. An absent or mismatched media id or unknown status prevents creation. A successful upload records the status seen.
 - **Ledger.** A created Pin is a `pnp_` object and a publication row at once (the executor's `on_created`), so a crash after Pinterest's answer never loses a Pin the budget must count.
 - **Trial visibility.** Under Trial access a created Pin is visible only to the creator ✅; comms reports `SUCCEEDED` either way (D-P11).
 
@@ -171,7 +177,7 @@ Semantics: `board.create`, `pin.create` and `media.upload` are `CREATE` (`none`,
 
 ## 8. Error classification (`classify.py`)
 
-Writes, by HTTP status: 2xx with a JSON object is `SUCCEEDED` (the Pin or board `id`, or the `media_id`, as the provider ref); 400 and 409 are `FAILED_PERMANENT INVALID_ARGUMENT`; 401 is `FAILED_TRANSIENT CREDENTIAL`; 403 is `FAILED_PERMANENT NOT_AUTHORIZED`; 404 is `FAILED_PERMANENT NOT_FOUND`; 429 is `FAILED_TRANSIENT RATE_LIMITED`; 5xx, a non-JSON body and any transport failure after connecting are `OUTCOME_UNKNOWN`; a connection never made is `FAILED PROVIDER_UNAVAILABLE`. The upload: 2xx is success; 4xx is `FAILED UPLOAD_FAILED`; else `OUTCOME_UNKNOWN`. Reads: 401 and 403 `NOT_AUTHORIZED`, 404 `NOT_FOUND`, 400 `INVALID_ARGUMENT`, 429 `RATE_LIMITED` (with `retry_after` from `x-ratelimit-reset` when numeric), else `PROVIDER_UNAVAILABLE`.
+Writes, by HTTP status: 2xx with a JSON object is `SUCCEEDED` (the Pin or board `id`, or the `media_id`, as the provider ref); 400 and 409 are `FAILED_PERMANENT INVALID_ARGUMENT`; 401 is `FAILED_TRANSIENT CREDENTIAL`; 403 is `FAILED_PERMANENT NOT_AUTHORIZED`; 404 is `FAILED_PERMANENT NOT_FOUND`; 429 is `FAILED_TRANSIENT RATE_LIMITED`; 5xx, a non-JSON body and any transport failure after connecting are `OUTCOME_UNKNOWN`; a connection never made is `FAILED PROVIDER_UNAVAILABLE`. A successful upload returns a media ref. A definite refusal returns `FAILED UPLOAD_FAILED`. For an ambiguous upload, read the registered media status once. Only the matching media id with `processing` or `succeeded` confirms receipt. A matching `failed` returns `FAILED MEDIA_FAILED`. Otherwise retain `OUTCOME_UNKNOWN` and never send the bytes again. Reads: 401 and 403 `NOT_AUTHORIZED`, 404 `NOT_FOUND`, 400 `INVALID_ARGUMENT`, 429 `RATE_LIMITED` (with `retry_after` from `x-ratelimit-reset` when numeric), else `PROVIDER_UNAVAILABLE`.
 
 ## 9. Hosts
 
@@ -204,7 +210,7 @@ Unit and runtime tests over a recording fake of `api.pinterest.com` and the uplo
 1. Whether a refresh answers a new refresh token (GP-2). comms rotates whatever comes back.
 2. The real upload host suffix (GP-4). `amazonaws.com` is pinned as the suffix; the live host is recorded.
 3. Whether Standard access review needs the OAuth demo from comms' CLI (Pinterest accepts terminal recordings ✅). Owner's step.
-4. The redirect URI: a static page under `site/pinterest/` that shows the `code` for copying is the simplest; it is not part of this proposal.
+4. The operator supplies a registered HTTPS redirect destination under their control. Keep its query string out of logs. Hosting this destination is outside this proposal.
 
 ## References
 

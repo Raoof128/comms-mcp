@@ -2257,7 +2257,7 @@ def phase_v03_daemon(ledger: Ledger) -> None:
     )
     ledger.run(
         area,
-        "pinterest: the app secret and the OAuth code are read at a hidden prompt on a real terminal, exchanged, proved, and nothing secret is echoed",
+        "pinterest: the hidden prompt accepts the app secret and matching OAuth redirect without echoing private data",
         lambda: verdict("pn_account_add_hidden_prompt"),
     )
     ledger.run(
@@ -2282,7 +2282,7 @@ def phase_v03_daemon(ledger: Ledger) -> None:
     )
     ledger.run(
         area,
-        "pinterest: token refresh rotates the tokens and the account keeps working",
+        "pinterest: due refresh skips fresh tokens, forced refresh rotates them and reauth preserves refs",
         lambda: verdict("pn_token_refresh"),
     )
     ledger.run(

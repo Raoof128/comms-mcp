@@ -3,8 +3,8 @@
 The argument checks are ``AdminOperations.validate``'s (shapes only, nothing touched): a Pin's
 board, kind and texts within Pinterest's limits; a board's name and privacy (never ``SECRET``);
 a video upload's bytes and mime. ``pin_body`` is the one place a ``POST /v5/pins`` body is
-built. ``budget_used`` reads the publication ledger for the rolling 24 hours. Every URL the model
-supplies is checked with the one ``public_url`` rule and passed to Pinterest, never fetched.
+built. ``budget_used`` counts the last 24 hours of Pins, including unknown outcomes. The one
+``public_url`` rule checks each URL before it is passed to Pinterest. Comms never fetches it.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import Any
 
-from comms.core import refs
+from comms.core import mutations, refs, timeutil
 from comms.transports.instagram.urls import public_url
 from comms.transports.pinterest import store
 from comms.transports.pinterest.accounts import AccountRuntime
@@ -30,6 +30,7 @@ __all__ = [
     "DESCRIPTION_MAX",
     "KINDS",
     "LINK_MAX",
+    "PIN_CREATE_TOOL",
     "TITLE_MAX",
     "budget_used",
     "check_board_create",
@@ -45,6 +46,7 @@ TITLE_MAX, DESCRIPTION_MAX, LINK_MAX, ALT_TEXT_MAX = 100, 800, 2048, 500  # ✅ 
 BOARD_NAME_MAX, BOARD_DESCRIPTION_MAX = 180, 500
 CAROUSEL_MIN, CAROUSEL_MAX = 2, 5  # ✅ multiple_image_urls items
 KINDS = ("image", "carousel", "video")
+PIN_CREATE_TOOL = "comms_pinterest_pin_create"
 BOARD_PRIVACIES = ("PUBLIC", "PROTECTED")  # never SECRET (D-P10)
 AI_DISCLOSURES = ("AI_MODIFIED", "SYNTHETIC_PERFORMER")
 _TEXTS = {"title": TITLE_MAX, "description": DESCRIPTION_MAX, "alt_text": ALT_TEXT_MAX}
@@ -76,15 +78,17 @@ def _texts(a: Mapping[str, Any]) -> None:
 
 
 def _disclosures(value: object) -> None:
-    if not isinstance(value, list) or len(set(value)) != len(value) or len(value) > 2:
+    if not isinstance(value, list) or any(item not in AI_DISCLOSURES for item in value):
         raise ValueError("ai_disclosures refused")
-    if any(item not in AI_DISCLOSURES for item in value):
+    if not value or len(set(value)) != len(value):
         raise ValueError("ai_disclosures refused")
 
 
 def check_pin_create(a: Mapping[str, Any]) -> None:
     kind = a.get("kind")
-    if kind not in _PIN_ALLOWED or set(a) - _PIN_ALLOWED[kind] or "board" not in a:
+    if not isinstance(kind, str) or kind not in _PIN_ALLOWED:
+        raise ValueError("pin arguments refused")
+    if set(a) - _PIN_ALLOWED[kind] or "board" not in a:
         raise ValueError("pin arguments refused")
     refs.check(a["board"], "pinterest_board")
     _texts(a)
@@ -138,7 +142,7 @@ def check_video_upload(a: Mapping[str, Any]) -> None:
     data, mime = a["data"], a["mime"]
     if not isinstance(data, bytes) or not 0 < len(data) <= VIDEO_MAX_BYTES:
         raise ValueError("video refused")
-    if mime not in VIDEO_MIMES:
+    if not isinstance(mime, str) or mime not in VIDEO_MIMES:
         raise ValueError("video mime refused")
 
 
@@ -178,4 +182,11 @@ def pin_update_body(a: Mapping[str, Any], board_id: str | None) -> dict[str, Any
 
 
 def budget_used(conn: Any, runtime: AccountRuntime, now: datetime) -> int:
-    return store.publications_since(conn, runtime.account_id, now - timedelta(hours=24))
+    """Pins of the last 24 hours (D-P7, R-PN3): the publication ledger, or the ``pin_create``
+    calls that made one or may have, whichever is more. A Pin with an unknown outcome is in the
+    second only; it may be public, so it counts."""
+    since = now - timedelta(hours=24)
+    calls = mutations.effects_since(
+        conn, tool=PIN_CREATE_TOOL, target_ref=runtime.ref, since=timeutil.iso(since)
+    )
+    return max(store.publications_since(conn, runtime.account_id, since), calls)

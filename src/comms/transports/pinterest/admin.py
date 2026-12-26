@@ -78,6 +78,10 @@ class PinterestAdmin:
         runtime = self._accounts.by_ref(target.destination_ref)
         if runtime is None:
             return ProviderResult("FAILED", "NOT_CONFIGURED")
+        if self._accounts.blocked(runtime.alias):
+            return ProviderResult("FAILED", "IDENTITY_MISMATCH")
+        if not runtime.policy.writes:
+            return ProviderResult("FAILED", "NOT_AUTHORIZED")
         try:
             if op.capability is C.BOARD_CREATE:
                 return self._board_create(runtime, op.args)
@@ -116,6 +120,10 @@ class PinterestAdmin:
         registered = classify_write(answer, ref_key="media_id")
         if registered.outcome != "SUCCEEDED":
             return registered
+        # Registration and upload are separate calls. A concurrent identity check can
+        # block the account while registration is in flight.
+        if self._accounts.blocked(runtime.alias):
+            return ProviderResult("FAILED", "IDENTITY_MISMATCH")
         envelope = answer.envelope or {}
         try:
             url, fields = upload.check_target(
@@ -123,23 +131,39 @@ class PinterestAdmin:
             )
         except ValueError:
             return ProviderResult("FAILED", "UPLOAD_FAILED")  # registered, never uploaded
+        assert registered.provider_ref is not None
         outcome = upload.upload_video(url, fields, a["data"], a["mime"], transport=self._transport)
-        if outcome == "ok":
-            assert registered.provider_ref is not None
+        status: str | None = "registered"
+        if outcome == "unknown":  # it may have arrived: the media's own status says (R-PN4)
+            status = self._status_after(runtime, registered.provider_ref)
+            if status == "failed":
+                return ProviderResult("FAILED", "MEDIA_FAILED")
+            if status in ("processing", "succeeded"):
+                outcome = "ok"
+        if outcome == "ok" and status is not None:
             store.record_media(  # the ledger row at once, whatever happens to the executor next
                 self._conn, runtime.account_id, registered.provider_ref, now=self._clock(),
-                status="registered",
+                status=status,
             )  # fmt: skip
             return ProviderResult("SUCCEEDED", None, provider_ref=registered.provider_ref)
         if outcome == "refused":
             return ProviderResult("FAILED", "UPLOAD_FAILED")
         return ProviderResult("OUTCOME_UNKNOWN", None)
 
+    def _status_after(self, runtime: AccountRuntime, media_id: str) -> str | None:
+        if self._accounts.blocked(runtime.alias):
+            return None  # no further call, and no evidence of what the upload did
+        try:
+            body = api_read(runtime.api, lambda: runtime.api.get("media/{id}", media_id))
+        except CommsError:
+            return None  # still unknown
+        return media_status(body, expected_id=media_id)
+
     def _video_ready(self, runtime: AccountRuntime, ref: str) -> tuple[str, str | None]:
         """The upload's media id, and a failure code when it is not ``succeeded``."""
         row = store.media(self._conn, ref, runtime.account_id)
         body = api_read(runtime.api, lambda: runtime.api.get("media/{id}", row.media_id))
-        status = media_status(body)
+        status = media_status(body, expected_id=row.media_id)
         if status is None:
             return row.media_id, "PROVIDER_UNAVAILABLE"
         store.mark_media(self._conn, row.ref, status)
@@ -152,6 +176,8 @@ class PinterestAdmin:
             media_id, blocked = self._video_ready(runtime, a["media"])
             if blocked is not None:
                 return ProviderResult("FAILED", blocked)
+            if self._accounts.blocked(runtime.alias):
+                return ProviderResult("FAILED", "IDENTITY_MISMATCH")
         body = pin_body(a, board_id, media_id)
         result = write_call(lambda: runtime.api.post("pins", body=body))
         if result.outcome == "SUCCEEDED" and result.provider_ref:

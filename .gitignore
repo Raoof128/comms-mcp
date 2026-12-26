@@ -9,6 +9,7 @@
 .env.*
 !.env.example
 secrets/
+/.remember/
 
 # Runtime metadata (repo-root state dir only; src/comms/transports/telegram/runtime/ is source)
 /runtime/

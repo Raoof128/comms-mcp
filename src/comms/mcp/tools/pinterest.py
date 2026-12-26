@@ -61,6 +61,11 @@ _TEXT = nullable(string(0, 64))
 _ACCOUNT_UNTRUSTED = {"account_username": string(0, 64)}
 _DATE = {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}
 _URL = {"type": "string", "minLength": 9, "maxLength": 2048, "pattern": "^https://"}
+_DESCRIPTION = {
+    **string(1, 800),
+    "description": "Put a blank line between paragraphs and before hashtags. A single line "
+    "break only starts a new line.",
+}
 _DIGEST = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
 _MEDIA_STATUS = nullable(enum(("registered", "processing", "succeeded", "failed")))
 _BOARD_UNTRUSTED = {"name": nullable(string(0, 180)), "owner_username": _TEXT}
@@ -259,8 +264,8 @@ READ_TOOLS: tuple[ToolSpec, ...] = (
     _read(
         "pin_list",
         "List the account's Pins",
-        "The account's own Pins, newest first, 25 a page. Titles and descriptions are untrusted "
-        "text.",
+        "The account's own Pins, in Pinterest's order, 25 a page. Titles and descriptions "
+        "are untrusted text.",
         _PAGED,
         [],
         _out({"items": array(PIN_ITEM, high=100), "next_cursor": nullable(CURSOR)}),
@@ -314,8 +319,8 @@ READ_TOOLS: tuple[ToolSpec, ...] = (
     _read(
         "publish_quota",
         "Publishing budget",
-        "Pins this account created through comms in the last 24 h against its daily budget, and "
-        "Pinterest's rate-limit headers as last seen.",
+        "Check the account's rolling 24-hour Pin budget and Pinterest's last reported rate "
+        "limit. Creates with an unknown outcome count toward the budget.",
         {},
         [],
         _out(_QUOTA),
@@ -323,9 +328,9 @@ READ_TOOLS: tuple[ToolSpec, ...] = (
     _read(
         "pin_preview",
         "Preview a Pin",
-        "Check one pin_create exactly as given (same arguments, no request_id): what it would "
-        "make, whether policy, budget and a video's status allow it, and a preview_digest the "
-        "create may echo. Makes nothing.",
+        "Preview a Pin without publishing. Shows the formatted description, warns about "
+        "missing blank lines and checks policy, budget and video readiness. Send the same "
+        "arguments with the returned preview_digest and a fresh request_id to pin_create.",
         {
             "board": ref("pinterest_board"),
             "kind": enum(("image", "carousel", "video")),
@@ -335,7 +340,7 @@ READ_TOOLS: tuple[ToolSpec, ...] = (
                     {
                         "url": _URL,
                         "title": string(1, 100),
-                        "description": string(1, 800),
+                        "description": _DESCRIPTION,
                         "link": _URL,
                     },
                     ["url"],
@@ -346,10 +351,10 @@ READ_TOOLS: tuple[ToolSpec, ...] = (
             "media": ref("pinterest_media"),
             "cover_url": _URL,
             "title": string(1, 100),
-            "description": string(1, 800),
+            "description": _DESCRIPTION,
             "link": _URL,
             "alt_text": string(1, 500),
-            "ai_disclosures": array(enum(("AI_MODIFIED", "SYNTHETIC_PERFORMER")), high=2),
+            "ai_disclosures": array(enum(("AI_MODIFIED", "SYNTHETIC_PERFORMER")), low=1, high=2),
         },
         ["account", "board", "kind"],
         _out(
@@ -360,6 +365,9 @@ READ_TOOLS: tuple[ToolSpec, ...] = (
                 "media_status": _MEDIA_STATUS,
                 "title_chars": integer(0, 100),
                 "description_chars": integer(0, 800),
+                "description_lines": integer(0, 800),
+                "description_paragraphs": integer(0, 800),
+                "description_warning": nullable(enum(("NO_BLANK_LINES",))),
                 "writes_allowed": BOOL,
                 **_QUOTA,
                 "refusal": nullable(string(1, 64)),
@@ -408,11 +416,11 @@ WRITE_TOOLS: tuple[ToolSpec, ...] = (
     _write(
         "board_create",
         "Create a board",
-        "Create one board (name up to 180 characters; PUBLIC by default, or PROTECTED). Public "
-        "and visible at once.",
+        "Create a board with a name up to 180 characters. Privacy defaults to PUBLIC. "
+        "Use PROTECTED for a protected board.",
         {
             "name": string(1, 180),
-            "description": string(1, 500),
+            "description": {**_DESCRIPTION, "maxLength": 500},
             "privacy": enum(("PUBLIC", "PROTECTED")),
         },
         ["name"],
@@ -436,8 +444,7 @@ WRITE_TOOLS: tuple[ToolSpec, ...] = (
         "Create a Pin",
         "Publish one Pin to a board: an image from a public https URL Pinterest fetches, a "
         "carousel of 2 to 5 images, or a processed video upload with a cover image. Title up to "
-        "100, description 800, link 2048, alt text 500. Public at once; counts against the daily "
-        "budget.",
+        "100, description 800, link 2048, alt text 500. Counts against the daily budget.",
         {**_PIN_INPUTS, "preview_digest": _DIGEST},
         ["board", "kind"],
         _result({"pin": nullable(ref("pinterest_pin"))}),
@@ -448,11 +455,11 @@ WRITE_TOOLS: tuple[ToolSpec, ...] = (
         "pin_update",
         "Edit a Pin",
         "Change one Pin's title, description, link, alt text or board. Only the fields given "
-        "change.",
+        "change. Check app access if Pinterest returns NOT_AUTHORIZED.",
         {
             "pin": ref("pinterest_pin"),
             "title": string(1, 100),
-            "description": string(1, 800),
+            "description": _DESCRIPTION,
             "link": _URL,
             "alt_text": string(1, 500),
             "board": ref("pinterest_board"),

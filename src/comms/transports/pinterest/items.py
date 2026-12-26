@@ -2,24 +2,22 @@
 
 Every provider id becomes an opaque ref here (``pnb_``, ``pnp_``); every text Pinterest returns
 (titles, descriptions, board names, usernames, links) is untrusted and bounded, control
-characters stripped. Image and thumbnail URLs are never passed on: a CDN address is not what a
-caller needs, and Pinterest's ``link`` is the one URL a Pin carries, under ``untrusted``.
+characters stripped by the one ``clean`` rule (``transports/instagram/media.py``). Image and
+thumbnail URLs are never passed on. A Pin's ``link`` belongs under ``untrusted``.
 """
 
 from __future__ import annotations
 
-import math
 import re
-import unicodedata
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
 from comms.core.errors import CommsError
-from comms.core.providers.pinterest_analytics import DATA_STATUSES
+from comms.core.providers.pinterest_analytics import ACCOUNT_METRICS, DATA_STATUSES, PIN_METRICS
+from comms.transports.instagram.media import clean, count
 from comms.transports.pinterest import store
 from comms.transports.pinterest.accounts import AccountRuntime
-from comms.transports.pinterest.classify import api_read
 
 __all__ = [
     "ACCOUNT_TYPES",
@@ -39,7 +37,10 @@ __all__ = [
 ]
 
 _ID = re.compile(r"\A[0-9]{1,24}\Z")
-_BOOKMARK = re.compile(r"\A[A-Za-z0-9_=+/\-]{1,2048}\Z")
+_BOOKMARK = re.compile(r"\A[\x21-\x7e]{1,2048}\Z")  # opaque: printable ASCII
+_DAY = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
+# Pin detail includes lower-case lifetime counts alongside the analytics endpoint's names.
+_METRICS = frozenset((*PIN_METRICS, *ACCOUNT_METRICS, "COMMENT", "REACTION"))
 ACCOUNT_TYPES = ("PINNER", "BUSINESS")
 BOARD_PRIVACIES = ("PUBLIC", "PROTECTED", "SECRET")
 MEDIA_TYPES = ("image", "video", "multiple_images", "multiple_videos", "multiple_mixed")
@@ -58,6 +59,8 @@ CREATIVE_TYPES = (
     "MAX_WIDTH_REGULAR_COLLECTION",
     "MAX_WIDTH_VIDEO_COLLECTION",
     "APP",
+    "CTV_VIDEO",
+    "SEARCH_TEXT_AD",
 )
 _PROFILE_FIELDS = (
     "account_type",
@@ -69,23 +72,11 @@ _PROFILE_FIELDS = (
 )
 
 
-def clean(value: Any, limit: int) -> str | None:
-    """Untrusted text: control characters (Unicode category C*, except newline) removed, then
-    capped at ``limit`` characters. ``None`` for anything that is not a string."""
-    if not isinstance(value, str):
-        return None
-    kept = "".join(ch for ch in value if ch == "\n" or not unicodedata.category(ch).startswith("C"))
-    return kept[:limit]
-
-
-def count(value: Any) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
-
-
 def number(value: Any) -> float | int | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return value if math.isfinite(value) and abs(value) < 1e15 else None  # no NaN, no infinity
+    # A direct comparison also rejects NaN and infinity without converting large ints to float.
+    return value if abs(value) < 10**15 else None
 
 
 def provider_id(value: Any) -> str:
@@ -97,11 +88,17 @@ def provider_id(value: Any) -> str:
 
 
 def page_of(body: Mapping[str, Any]) -> tuple[list[Any], str | None]:
-    """A page's items and its ``bookmark`` (``None`` on the last page)."""
+    """A page's items and its ``bookmark`` (``None`` on the last page). A bookmark comms cannot
+    use is a failure: passing for the last page, it would hide everything after it."""
     items = body.get("items")
+    if not isinstance(items, list):
+        raise CommsError("PROVIDER_UNAVAILABLE")
     bookmark = body.get("bookmark")
-    more = isinstance(bookmark, str) and _BOOKMARK.match(bookmark) is not None
-    return (items if isinstance(items, list) else []), (bookmark if more else None)
+    if bookmark == "":
+        bookmark = None
+    if bookmark is not None and not (isinstance(bookmark, str) and _BOOKMARK.match(bookmark)):
+        raise CommsError("PROVIDER_UNAVAILABLE")
+    return items, bookmark
 
 
 def _stamp(value: Any) -> str | None:
@@ -111,15 +108,15 @@ def _stamp(value: Any) -> str | None:
         return None
     try:
         parsed = datetime.fromisoformat(value)
-    except ValueError:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def profile(runtime: AccountRuntime) -> dict[str, Any]:
-    body = api_read(runtime.api, runtime.api.me)
+def profile(body: Mapping[str, Any]) -> dict[str, Any]:
+    """Render the exact profile response whose account identity passed verification."""
     account_type = body.get("account_type")
     out: dict[str, Any] = {
         "account_type": account_type if account_type in ACCOUNT_TYPES else None,
@@ -160,7 +157,12 @@ def _metric_map(value: Any, limit: int = 64) -> dict[str, float | int] | None:
         return None
     out = {}
     for name, raw in value.items():
-        if isinstance(name, str) and len(name) <= 64 and number(raw) is not None:
+        if (
+            isinstance(name, str)
+            and name.isascii()
+            and name.upper() in _METRICS
+            and number(raw) is not None
+        ):
             out[name] = raw
         if len(out) >= limit:
             break
@@ -206,9 +208,13 @@ def pin_item(
     }
 
 
-def media_status(raw: Mapping[str, Any]) -> str | None:
+def media_status(raw: Mapping[str, Any], *, expected_id: str) -> str | None:
+    """Only the requested upload can settle an ambiguous POST or authorize a video Pin."""
+    identity = raw.get("media_id")
+    if not isinstance(identity, (str, int)) or str(identity) != expected_id:
+        return None
     status = raw.get("status")
-    return status if status in store.MEDIA_STATUSES else None
+    return status if isinstance(status, str) and status in store.MEDIA_STATUSES else None
 
 
 def analytics(body: Mapping[str, Any]) -> dict[str, Any]:
@@ -217,14 +223,15 @@ def analytics(body: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(block, dict):
         block = next((v for v in body.values() if isinstance(v, dict)), {})
     daily = []
-    for row in block.get("daily_metrics") or ():
+    rows = block.get("daily_metrics")
+    for row in rows if isinstance(rows, list) else ():
         if not isinstance(row, dict):
             continue
         status = row.get("data_status")
         day = row.get("date")
         daily.append(
             {
-                "date": day if isinstance(day, str) and len(day) == 10 else None,
+                "date": day if isinstance(day, str) and _DAY.match(day) else None,
                 "data_status": status if status in DATA_STATUSES else None,
                 "metrics": _metric_map(row.get("metrics")) or {},
             }

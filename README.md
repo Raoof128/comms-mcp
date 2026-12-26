@@ -18,8 +18,11 @@ and WhatsApp through a single MCP server, with every write audited. It runs on t
   `docs/instagram-spec-v0.6.md`.
 - **Pinterest (proposed amendment A50):** one or more business accounts through Pinterest REST
   API v5 with OAuth 2.0 (continuous refresh): boards, Pins and analytics to read; boards, image,
-  carousel and video Pins to publish, Pins to edit and delete. A comms-side daily Pin budget, the
-  same opaque refs, audit chain and host prompts as everything else. Specification:
+  carousel and video Pins to publish, Pins to edit and delete. Preview paragraph spacing
+  before publishing. Unconfirmed creates count toward the rolling 24-hour budget. Sign in
+  with the full redirect URL at the hidden prompt. The daemon checks for expiring tokens
+  every six hours. See [token recovery](docs/runbooks/provider-credential-rotation.md).
+  Specification in
   `docs/pinterest-spec-v0.1.md`; live gates in `docs/runbooks/live-acceptance-pinterest.md`.
 - **One MCP catalog of 130 tools** (157 with the 27 Instagram tools, 175 with the 18 Pinterest
   tools): messages, media, groups and their admin, a directory of people, locations and

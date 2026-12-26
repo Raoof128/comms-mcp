@@ -27,6 +27,7 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -51,6 +52,7 @@ __all__ = ["RECOVERABLE", "DaemonStop", "Loop", "Workers", "build_workers", "sta
 
 _logger = logging.getLogger("comms.workers")
 MAX_BACKOFF_S = 300.0
+TOKEN_REFRESH_S = 21_600.0
 PAUSE_CHECK_S = 1.0  # a paused loop re-checks the latch this often, whatever its own period
 RECOVERABLE: tuple[type[BaseException], ...] = (
     BotTransportError,
@@ -79,6 +81,7 @@ class Loop:
     every: float
     effects: bool  # starts external effects: stops once the latch is set
     lane: Lane = "loop"
+    not_before: float = 0.0  # monotonic deadline carried across adapter reloads
 
 
 def startup_recovery(state: CommsState, lease: ExecutorLease, *, now: datetime) -> dict[str, int]:
@@ -116,6 +119,10 @@ class Workers:
 
     async def _run(self, loop: Loop, stop: asyncio.Event) -> None:
         period = loop.every
+        delay = loop.not_before - time.monotonic()
+        if delay > 0:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), timeout=delay)
         while not stop.is_set():
             if loop.effects and is_degraded(self._conn):
                 # A8: no new external effect while the trail is degraded; pause, never exit, so
@@ -174,10 +181,11 @@ def build_workers(
     intervals: Mapping[str, float] | None = None,
     maintenance: Callable[[], Any] | None = None,
     refresh_tokens: Callable[[], Any] | None = None,
+    refresh_after: float = 0.0,
     lanes: Lanes | None = None,
 ) -> Workers:
     every = {"deliver": 5.0, "schedule": 15.0, "bot_updates": 5.0, "webhook_inbox": 2.0,
-             "retention": 86_400.0, "relay": 60.0, "token_refresh": 21_600.0}  # fmt: skip
+             "retention": 86_400.0, "relay": 60.0, "token_refresh": TOKEN_REFRESH_S}  # fmt: skip
     every.update(intervals or {})
     conn = state.conn
     engine = Engine(conn, adapters.delivery, clock=clock)
@@ -203,9 +211,16 @@ def build_workers(
         )
     if maintenance is not None:  # the maintenance runner (A37): retention, daily; doctor wants 7
         loops.append(Loop("retention", maintenance, every["retention"], True, "exclusive"))
-    if refresh_tokens is not None:  # A49 4.4: Instagram tokens near expiry, four times a day
+    if refresh_tokens is not None:  # A49 and A50: check configured accounts four times a day
         loops.append(
-            Loop("token_refresh", refresh_tokens, every["token_refresh"], True, "exclusive")
+            Loop(
+                "token_refresh",
+                refresh_tokens,
+                every["token_refresh"],
+                True,
+                "exclusive",
+                not_before=refresh_after,
+            )
         )
     if adapters.worker is not None:
         loops.append(

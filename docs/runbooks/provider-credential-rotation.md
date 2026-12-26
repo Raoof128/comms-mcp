@@ -26,3 +26,29 @@ comms transport instagram doctor
 ```
 
 `reauth` accepts the same account only, and keeps its refs and ledger. `token refresh --due` does by hand what the daemon does by itself.
+
+## Pinterest tokens
+
+The daemon checks every six hours while it runs. To check manually, run the following commands.
+
+```bash
+comms transport pinterest token refresh --due
+comms transport pinterest doctor
+```
+
+A registered account with fewer than ten days left on its access token can refresh while its
+refresh token is valid. Use `comms transport pinterest token refresh --alias studio` for a
+specific account. If the refresh token is missing, expired or rejected, sign in again.
+Replace `studio` with the configured alias.
+
+```bash
+comms transport pinterest auth-url studio
+comms transport pinterest account reauth studio
+comms transport pinterest doctor
+```
+
+Open the first command's URL, approve access and paste the **entire redirect URL** into the
+second command's hidden prompt within 15 minutes. The URL contains a one-time code and state.
+Keep it out of chat and shell history. A new sign-in supersedes any previous link for the alias.
+Reauthorization checks the original Pinterest identity and keeps existing references. If
+credential storage was interrupted between the two token rotations, repeat this procedure.

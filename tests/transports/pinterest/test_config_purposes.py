@@ -15,9 +15,9 @@ from comms.transports.pinterest.config import PinterestSettings, parse_pinterest
 GOOD = {
     "app_id": "1234567",
     "redirect_uri": "https://raoof128.github.io/comms-mcp/pinterest/",
-    "default": "sarabi",
+    "default": "studio",
     "daily_pin_budget": 20,
-    "accounts": {"sarabi": {"label": "Sarabi's Fine Rugs", "writes": True, "sandbox": False}},
+    "accounts": {"studio": {"label": "Example Studio", "writes": True, "sandbox": False}},
 }
 
 
@@ -27,8 +27,8 @@ def _refuse(message):
 
 def test_the_section_parses_with_its_defaults():
     out = parse_pinterest({**GOOD, "daily_pin_budget": 50}, _refuse)
-    assert isinstance(out, PinterestSettings) and out.default == "sarabi"
-    assert out.accounts["sarabi"].writes and not out.accounts["sarabi"].sandbox
+    assert isinstance(out, PinterestSettings) and out.default == "studio"
+    assert out.accounts["studio"].writes and not out.accounts["studio"].sandbox
     assert out.daily_pin_budget == 50 and out.app_id == "1234567"
     minimal = parse_pinterest({"app_id": "1", "redirect_uri": GOOD["redirect_uri"]}, _refuse)
     assert minimal.accounts == {} and minimal.default is None and minimal.daily_pin_budget == 50
@@ -44,11 +44,11 @@ def test_the_section_parses_with_its_defaults():
         {**GOOD, "daily_pin_budget": 301},
         {**GOOD, "default": "ghost"},
         {**GOOD, "accounts": {"keystone": {"label": "x"}}},
-        {**GOOD, "accounts": {"Sarabi": {"label": "x"}}},
-        {**GOOD, "accounts": {"sarabi": {"label": "x", "dms": True}}},
-        {**GOOD, "accounts": {"sarabi": {"writes": True}}},
+        {**GOOD, "accounts": {"Studio": {"label": "x"}}},
+        {**GOOD, "accounts": {"studio": {"label": "x", "dms": True}}},
+        {**GOOD, "accounts": {"studio": {"writes": True}}},
         {**GOOD, "extra": 1},
-        {**GOOD, "accounts": {"sarabi": {"label": "x", "sandbox": "yes"}}},
+        {**GOOD, "accounts": {"studio": {"label": "x", "sandbox": "yes"}}},
     ],
 )
 def test_a_malformed_section_is_refused(bad):
@@ -62,12 +62,12 @@ def test_comms_json_carries_the_section(tmp_path):
     path.chmod(0o600)
     settings = load_settings(path)
     assert settings.adapter.pinterest is not None
-    assert settings.adapter.pinterest.accounts["sarabi"].label == "Sarabi's Fine Rugs"
+    assert settings.adapter.pinterest.accounts["studio"].label == "Example Studio"
 
 
 def test_the_purposes_resolve_and_the_alias_grammar_refuses_secret_words():
-    access, refresh = pinterest_token_purposes("sarabi")
-    assert (access, refresh) == ("pinterest-access-token.sarabi", "pinterest-refresh-token.sarabi")
+    access, refresh = pinterest_token_purposes("studio")
+    assert (access, refresh) == ("pinterest-access-token.studio", "pinterest-refresh-token.studio")
     for name in (access, refresh, PINTEREST_APP_SECRET):
         spec = purpose_of(name)
         assert spec is not None and (spec.kind, spec.rotation) == ("opaque", "staged")

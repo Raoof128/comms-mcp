@@ -67,16 +67,19 @@ since 2026-09-27), skip step 1 and give every command the same directories:
 
    Pinterest (proposed A50) is per account too: describe the app (`app_id`, `redirect_uri`) and
    each account in `comms.json` under `pinterest` (alias, label, `writes`, `sandbox`; no secret
-   and no ids), store the app secret, then add the account with the OAuth code. The secret and
-   the code are typed at the hidden prompt. The access token lasts 30 days and the refresh token
-   60: refresh before `comms doctor` reports `PN_TOKEN_EXPIRING`.
+   and no user ids). Enter the app secret at the hidden prompt. Open the address printed by
+   `auth-url` and approve the requested permissions. Within 15 minutes paste the **whole
+   redirect URL** into the hidden prompt for `account add`. Keep it out of chat, logs and
+   shell arguments. The running daemon checks for tokens due for renewal every six hours.
+   If a refresh token is missing or expired, follow the
+   [reauthorization steps](provider-credential-rotation.md#pinterest-tokens).
 
    ```bash
    comms credential set pinterest-app-secret
-   comms transport pinterest auth-url sarabi
-   comms transport pinterest account add sarabi
+   comms transport pinterest auth-url studio
+   comms transport pinterest account add studio
    comms transport pinterest doctor
-   comms transport pinterest token refresh --all
+   comms transport pinterest token refresh --due
    ```
 
 5. Add each MCP client. Its `cml1` seed goes to that client's helper only.

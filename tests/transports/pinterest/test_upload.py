@@ -43,6 +43,21 @@ def test_a_4xx_is_refused_and_a_5xx_is_unknown():
     )
 
 
+def test_an_upload_needs_only_the_status_and_closes_the_response():
+    closed = []
+
+    class Body(httpx.SyncByteStream):
+        def __iter__(self):
+            raise AssertionError("the upload response body should not be buffered")
+
+        def close(self):
+            closed.append(True)
+
+    transport = httpx.MockTransport(lambda _request: httpx.Response(201, stream=Body()))
+    assert upload_video(UPLOAD_HOST, FIELDS, b"x", "video/mp4", transport=transport) == "ok"
+    assert closed == [True]
+
+
 @pytest.mark.parametrize(
     ("url", "fields"),
     [
@@ -52,6 +67,8 @@ def test_a_4xx_is_refused_and_a_5xx_is_unknown():
         ("https://amazonaws.com.evil.example/", FIELDS),
         (UPLOAD_HOST, {}),
         (UPLOAD_HOST, {"bad name": "x"}),
+        (UPLOAD_HOST, {"file": "not the staged video"}),
+        (UPLOAD_HOST + "\n", FIELDS),
         (UPLOAD_HOST, {"key": 1}),
         (UPLOAD_HOST, {f"f{i}": "x" for i in range(40)}),
         (None, FIELDS),

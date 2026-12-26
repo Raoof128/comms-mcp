@@ -24,8 +24,8 @@ BOARD_ID, PIN_ID, NEW_PIN, NEW_BOARD, MEDIA_ID = (
     "549755885999",
     "777000111",
 )
-IMAGE = {"kind": "image", "url": "https://cdn.sarabi.example/rug.jpg", "title": "Vintage Arak",
-         "description": "Hand-knotted wool", "link": "https://sarabi.example/rug/1", "alt_text": "a rug"}  # fmt: skip
+IMAGE = {"kind": "image", "url": "https://cdn.studio.example/rug.jpg", "title": "Vintage Arak",
+         "description": "Hand-knotted wool", "link": "https://studio.example/rug/1", "alt_text": "a rug"}  # fmt: skip
 
 
 def _valid(tool, result):
@@ -216,6 +216,9 @@ def test_writes_off_refuse_before_provider(tmp_path):
             "link": "https://user@x.example/",
         },
         {"kind": "image", "url": "https://cdn.example.com/x.jpg", "ai_disclosures": ["DEEPFAKE"]},
+        {"kind": "image", "url": "https://cdn.example.com/x.jpg", "ai_disclosures": []},
+        {"kind": "image", "url": "https://cdn.example.com/x.jpg", "ai_disclosures": [[]]},
+        {"kind": [], "url": "https://cdn.example.com/x.jpg"},
         {"kind": "carousel", "images": [{"url": "https://cdn.example.com/1.jpg"}]},
         {"kind": "carousel", "images": [{"url": "https://cdn.example.com/1.jpg", "extra": 1}] * 2},
         {"kind": "video", "cover_url": "https://cdn.example.com/c.jpg"},  # no media
@@ -304,6 +307,7 @@ def test_a_refused_upload_fails_and_an_ambiguous_one_is_unknown(world):
                                                  "request_id": _req()}, b"x" * 10, "video/mp4")  # fmt: skip
     assert (out["result"], out["code"], out["media"]) == ("FAILED", "UPLOAD_FAILED", None)
     world["fake"].upload_status = 500
+    world["fake"].route("GET", f"/v5/media/{MEDIA_ID}", 503, {"code": 1})  # no word from Pinterest
     out = world["service"].video_upload(CLIENT, {"account": "main", "upload": "upl_" + "c" * 26,
                                                  "request_id": _req()}, b"x" * 10, "video/mp4")  # fmt: skip
     assert out["result"] == "OUTCOME_UNKNOWN"

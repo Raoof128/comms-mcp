@@ -3,8 +3,8 @@ It lives in ``runtime`` because it composes the transport with comms services, a
 ``runtime`` may import both (R-IG4).
 
 A read resolves the account (by alias, else ``pinterest.default``), checks its identity once per
-daemon lifetime (4.5), checks the capability, and calls Pinterest through the account's
-``PinterestApi``. Every provider id becomes an opaque ref; every text is untrusted. A page's
+daemon lifetime (every time for ``whoami``), checks the capability, and calls Pinterest through
+the account's ``PinterestApi``. Every provider id becomes an opaque ref. A page's
 ``bookmark`` becomes a client-bound ``cur_`` through ``ContextHandles``, with the ``pna_`` as the
 handle's target and ``pinterest`` as its actor, so a cursor from one tool, client, account or
 epoch never reads another. Nothing is persisted but the refs and the ledgers.
@@ -28,6 +28,7 @@ from comms.core.providers.protocols import SemanticOperation
 from comms.services.capability import STATE_CODE, CapabilityService
 from comms.services.handles import ContextHandles
 from comms.services.mutations import CallContext, MutationExecutor
+from comms.transports.instagram.layout import laid_out, spacing
 from comms.transports.pinterest import store
 from comms.transports.pinterest.accounts import ACTOR, AccountRuntime, PinterestAccounts
 from comms.transports.pinterest.classify import api_read
@@ -38,8 +39,9 @@ from comms.transports.pinterest.items import (
     page_of,
     pin_item,
     profile,
+    provider_id,
 )
-from comms.transports.pinterest.publish import budget_used, check_pin_create
+from comms.transports.pinterest.publish import PIN_CREATE_TOOL, budget_used, check_pin_create
 
 __all__ = ["PinterestService"]
 
@@ -66,13 +68,18 @@ class PinterestService:
 
     # -- shared --------------------------------------------------------------------------------
 
-    def _read(self, alias: object, capability: C) -> tuple[AccountRuntime, str]:
+    def _read(
+        self, alias: object, capability: C, *, fresh: bool = False
+    ) -> tuple[AccountRuntime, str]:
         runtime = self._accounts.resolve(alias, for_write=False)
-        username = self._accounts.username(runtime)
+        username = self._accounts.username(runtime, fresh=fresh)
+        self._require_read(runtime, capability)
+        return runtime, username
+
+    def _require_read(self, runtime: AccountRuntime, capability: C) -> None:
         state = self._capability.state(ACTOR, runtime.target(), capability)
         if state is not S.AVAILABLE:
             raise CommsError(STATE_CODE[state])
-        return runtime, username
 
     @staticmethod
     def _head(
@@ -121,9 +128,16 @@ class PinterestService:
     ) -> tuple[list[Any], str | None]:  # fmt: skip
         bookmark = self._bookmark(client, kind, runtime, args)
         limit = args.get("limit", _PAGE)
+        if type(limit) is not int or not 1 <= limit <= _PAGE_MAX:
+            raise CommsError("INVALID_ARGUMENT")
         params = {"page_size": str(limit), **({"bookmark": bookmark} if bookmark else {})}
         body = api_read(runtime.api, lambda: call(params))
         items, more = page_of(body)
+        # An invalid page cannot become an empty result or a cursor that never advances.
+        if len(items) > limit or any(not isinstance(item, dict) for item in items):
+            raise CommsError("PROVIDER_UNAVAILABLE")
+        if more is not None and more == bookmark:
+            raise CommsError("PROVIDER_UNAVAILABLE")
         return items, self._token(client, kind, runtime, args, more)
 
     # -- account and profile ---------------------------------------------------------------------
@@ -155,7 +169,7 @@ class PinterestService:
         return {"accounts": accounts, "default": self._accounts.settings.default}
 
     def whoami(self, args: Mapping[str, Any]) -> dict[str, Any]:
-        runtime, username = self._read(args.get("account"), C.PROFILE_READ)
+        runtime, username = self._read(args.get("account"), C.PROFILE_READ, fresh=True)
         row = store.account_by_ref(self._conn, runtime.ref)
         return {**self._head(runtime, username), "identity_checked": True,
                 "sandbox": runtime.policy.sandbox,
@@ -163,8 +177,10 @@ class PinterestService:
                 "refresh_expires_at": row.refresh_expires_at if row else None}  # fmt: skip
 
     def profile(self, args: Mapping[str, Any]) -> dict[str, Any]:
-        runtime, username = self._read(args.get("account"), C.PROFILE_READ)
-        found = profile(runtime)
+        runtime = self._accounts.resolve(args.get("account"), for_write=False)
+        body, username = self._accounts.profile(runtime)
+        self._require_read(runtime, C.PROFILE_READ)
+        found = profile(body)
         return {**found, **self._head(runtime, username, found.pop("untrusted"))}
 
     # -- boards ----------------------------------------------------------------------------------
@@ -178,7 +194,7 @@ class PinterestService:
 
         data, token = self._page(client, "board_list", runtime, args, call)
         now = self._clock()
-        items = [board_item(self._conn, runtime, r, now=now) for r in data if isinstance(r, dict)]
+        items = [board_item(self._conn, runtime, r, now=now) for r in data]
         return {**self._head(runtime, username), "items": items, "next_cursor": token}
 
     def _board_id(self, runtime: AccountRuntime, board: object) -> str:
@@ -188,6 +204,8 @@ class PinterestService:
         runtime, username = self._read(args.get("account"), C.BOARD_GET)
         ident = self._board_id(runtime, args["board"])
         raw = api_read(runtime.api, lambda: runtime.api.get("boards/{id}", ident))
+        if provider_id(raw.get("id")) != ident:
+            raise CommsError("PROVIDER_UNAVAILABLE")
         item = board_item(self._conn, runtime, raw, now=self._clock())
         return {**item, **self._head(runtime, username, item.pop("untrusted"))}
 
@@ -200,7 +218,7 @@ class PinterestService:
 
         data, token = self._page(client, "board_pins", runtime, args, call)
         now = self._clock()
-        items = [pin_item(self._conn, runtime, r, now=now) for r in data if isinstance(r, dict)]
+        items = [pin_item(self._conn, runtime, r, now=now) for r in data]
         return {**self._head(runtime, username), "items": items, "next_cursor": token}
 
     # -- pins ------------------------------------------------------------------------------------
@@ -213,7 +231,7 @@ class PinterestService:
 
         data, token = self._page(client, "pin_list", runtime, args, call)
         now = self._clock()
-        items = [pin_item(self._conn, runtime, r, now=now) for r in data if isinstance(r, dict)]
+        items = [pin_item(self._conn, runtime, r, now=now) for r in data]
         return {**self._head(runtime, username), "items": items, "next_cursor": token}
 
     def _pin_id(self, runtime: AccountRuntime, pin: object) -> str:
@@ -224,6 +242,8 @@ class PinterestService:
         ident = self._pin_id(runtime, args["pin"])
         params = {"pin_metrics": "true" if args.get("metrics") else "false"}
         raw = api_read(runtime.api, lambda: runtime.api.get("pins/{id}", ident, params=params))
+        if provider_id(raw.get("id")) != ident:
+            raise CommsError("PROVIDER_UNAVAILABLE")
         item = pin_item(self._conn, runtime, raw, now=self._clock())
         return {**item, **self._head(runtime, username, item.pop("untrusted"))}
 
@@ -256,7 +276,7 @@ class PinterestService:
         runtime, username = self._read(args.get("account"), C.MEDIA_STATUS_READ)
         row = store.media(self._conn, args["media"], runtime.account_id)
         body = api_read(runtime.api, lambda: runtime.api.get("media/{id}", row.media_id))
-        status = media_status(body)
+        status = media_status(body, expected_id=row.media_id)
         if status is not None:
             store.mark_media(self._conn, row.ref, status)
         return {**self._head(runtime, username), "media": row.ref, "status": status}
@@ -274,12 +294,9 @@ class PinterestService:
         runtime, username = self._read(args.get("account"), C.PUBLISHING_QUOTA_READ)
         return {**self._head(runtime, username), **self._quota(runtime)}
 
-    def _blocked(self, runtime: AccountRuntime) -> str | None:
-        """What a ``pin_create`` answers before Pinterest: the ledger's budget."""
-        if (
-            budget_used(self._conn, runtime, self._clock())
-            >= self._accounts.settings.daily_pin_budget
-        ):
+    def _blocked(self, used: int) -> str | None:
+        """What a ``pin_create`` answers before Pinterest: the daily budget."""
+        if used >= self._accounts.settings.daily_pin_budget:
             return "PIN_BUDGET"
         return None
 
@@ -288,9 +305,7 @@ class PinterestService:
         the create may echo. Read-only: for a video, the upload's status is read."""
         runtime = self._accounts.resolve(a.get("account"), for_write=True)
         username = self._accounts.username(runtime)
-        state = self._capability.state(ACTOR, runtime.target(), C.PUBLISHING_QUOTA_READ)
-        if state is not S.AVAILABLE:
-            raise CommsError(STATE_CODE[state])
+        self._require_read(runtime, C.PUBLISHING_QUOTA_READ)
         args = _create_args(a, ("account",))
         try:
             check_pin_create(args)
@@ -304,9 +319,14 @@ class PinterestService:
             ]
         write_state = self._capability.state(ACTOR, runtime.target(), C.PIN_CREATE)
         refusal = STATE_CODE[write_state] if write_state is not S.AVAILABLE else None
-        if refusal is None and media_state is not None and media_state != "succeeded":
-            refusal = "MEDIA_FAILED" if media_state == "failed" else "MEDIA_NOT_READY"
+        if refusal is None and args["kind"] == "video":
+            if media_state is None:
+                refusal = "PROVIDER_UNAVAILABLE"
+            elif media_state != "succeeded":
+                refusal = "MEDIA_FAILED" if media_state == "failed" else "MEDIA_NOT_READY"
         title, description = args.get("title"), args.get("description")
+        lines, paragraphs, warning = spacing(description) if description else (0, 0, None)
+        quota = self._quota(runtime)
         return {
             **self._head(runtime, username),
             "kind": args["kind"],
@@ -315,14 +335,25 @@ class PinterestService:
             "media_status": media_state,
             "title_chars": len(title) if isinstance(title, str) else 0,
             "description_chars": len(description) if isinstance(description, str) else 0,
+            "description_lines": lines,
+            "description_paragraphs": paragraphs,
+            "description_warning": warning,
             "writes_allowed": write_state is S.AVAILABLE,
-            **self._quota(runtime),
-            "refusal": refusal or self._blocked(runtime),
+            **quota,
+            "refusal": refusal or self._blocked(quota["pins_last_24h"]),
             "preview_digest": _preview_digest("pin_create", runtime.ref, args),
             "untrusted_text": description if isinstance(description, str) else None,
         }
 
     # -- writes ------------------------------------------------------------------------------------
+
+    def writable(self, account: object, capability: C) -> tuple[AccountRuntime, str]:
+        """The named account (never a default, D-P5), its identity and its ceiling
+        (``NOT_AUTHORIZED`` before anything is recorded or a staged file is taken)."""
+        runtime = self._accounts.resolve(account, for_write=True)
+        username = self._accounts.username(runtime)
+        self._capability.require_for_write(ACTOR, runtime.target(), capability)
+        return runtime, username
 
     def _write(
         self,
@@ -336,13 +367,10 @@ class PinterestService:
         | None = None,
         prepare: Callable[[AccountRuntime], dict[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
-        """One write: the named account (never a default, D-P5), its identity, its ceiling
-        (``NOT_AUTHORIZED`` before anything is recorded), then the executor (A28, A41)."""
+        """One write: ``writable``, then the executor (A28, A41)."""
         if self._executor is None:
             raise CommsError("NOT_CONFIGURED")
-        runtime = self._accounts.resolve(a.get("account"), for_write=True)
-        username = self._accounts.username(runtime)
-        self._capability.require_for_write(ACTOR, runtime.target(), capability)
+        runtime, username = self.writable(a.get("account"), capability)
         head = {**self._head(runtime, username), "actor": ACTOR}
         replay = records.find(self._conn, client, a["request_id"]) is not None
         if prepare is not None and not replay:  # a replay answers its record (A28), unchecked
@@ -415,13 +443,13 @@ class PinterestService:
             self._board_id(runtime, args["board"])  # NOT_FOUND before anything is recorded
             if args["kind"] == "video":
                 store.media(self._conn, args["media"], runtime.account_id)
-            code = self._blocked(runtime)
+            code = self._blocked(budget_used(self._conn, runtime, self._clock()))
             if code is None:
                 return None
             return {"result": "FAILED", "code": code, "op_ref": None, "replayed": False}
 
         result = self._write(
-            client, "comms_pinterest_pin_create", a, C.PIN_CREATE, args,
+            client, PIN_CREATE_TOOL, a, C.PIN_CREATE, args,
             on_created=self._object_made("pin", "pin"), prepare=prepare,
         )  # fmt: skip
         return {"pin": None, **result}
@@ -449,9 +477,20 @@ class PinterestService:
 
 
 def _create_args(a: Mapping[str, Any], drop: tuple[str, ...]) -> dict[str, Any]:
-    """A write's arguments as Pinterest will see them: everything but comms' own fields."""
-    return {k: (list(v) if isinstance(v, (list, tuple)) else v) for k, v in a.items()
+    """A write's arguments as Pinterest will see them: everything but comms' own fields, each
+    description laid out (R-PN4), so preview, digest and post agree."""
+    args = {k: (list(v) if isinstance(v, (list, tuple)) else v) for k, v in a.items()
             if k not in drop}  # fmt: skip
+    if isinstance(args.get("images"), list):
+        args["images"] = [_laid_out(i) if isinstance(i, dict) else i for i in args["images"]]
+    return _laid_out(args)
+
+
+def _laid_out(item: Mapping[str, Any]) -> dict[str, Any]:
+    """``item`` with its description laid out; one with nothing left to say is refused by the
+    argument check that follows."""
+    text = item.get("description")
+    return {**item, "description": laid_out(text)} if isinstance(text, str) else dict(item)
 
 
 def _preview_digest(tool: str, account_ref: str, args: Mapping[str, Any]) -> str:

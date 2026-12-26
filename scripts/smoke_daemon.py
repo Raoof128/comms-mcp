@@ -18,7 +18,7 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -621,12 +621,13 @@ PN_USER = "900000000000000099"  # the selftest daemon's scripted account (runtim
 
 
 def drive_pinterest(root: Path) -> dict[str, Any]:
-    """Proposed A50 on the real daemon: the app secret and an account's OAuth code at the hidden
+    """Proposed A50 on the real daemon: the app secret and the OAuth redirect at the hidden
     prompt, all 18 Pinterest tools over HTTP /mcp against the selftest daemon's scripted
     api.pinterest.com and upload host, a replay, both doctors, a token refresh, the audit chain,
     and the account removed again."""
     import base64
     import hashlib
+    from urllib.parse import parse_qs, urlencode, urlsplit
 
     import jsonschema
 
@@ -637,7 +638,8 @@ def drive_pinterest(root: Path) -> dict[str, Any]:
     specs = {s.name: s for s in TOOL_CATALOG}
     d = Daemon(root / "pn")
     d.json("keys", "provision", "--state-dir", str(d.state), "--runtime-dir", str(d.run))
-    d.settings(pinterest={"app_id": "1234567", "redirect_uri": "https://raoof128.github.io/comms-mcp/pinterest/",
+    redirect = "https://example.com/pinterest/"
+    d.settings(pinterest={"app_id": "1234567", "redirect_uri": redirect,
                           "default": "main", "daily_pin_budget": 5,
                           "accounts": {"main": {"label": "Smoke", "writes": True, "sandbox": False}}})  # fmt: skip
     d.start()
@@ -653,17 +655,28 @@ def drive_pinterest(root: Path) -> dict[str, Any]:
         out["pn_unconfigured_before_add"] = code(before) == "NOT_CONFIGURED" or before
 
         secret_set = d.tty("credential", "set", "pinterest-app-secret", secret=PN_SECRET)
-        url = d.json("transport", "pinterest", "auth-url", "main")
-        added = d.tty("transport", "pinterest", "account", "add", "main", secret=PN_CODE)
-        reply = json.loads(added.stdout) if added.returncode == 0 else {}
+
+        def sign_in(verb: str) -> dict[str, Any]:
+            url = d.json("transport", "pinterest", "auth-url", "main")["url"]
+            assert url.startswith("https://www.pinterest.com/oauth/?client_id=1234567&")
+            query = parse_qs(urlsplit(url).query)
+            assert query["redirect_uri"] == [redirect]
+            (state,) = query["state"]
+            callback = redirect + "?" + urlencode({"code": PN_CODE, "state": state})
+            result = d.tty("transport", "pinterest", "account", verb, "main", secret=callback)
+            for value in (state, PN_CODE, PN_USER, "pina_", "pinr_"):
+                if value in result.stdout + result.stderr:
+                    raise AssertionError("Pinterest sign-in echoed private data")
+            if result.returncode:
+                raise AssertionError(f"Pinterest account {verb} failed")
+            return json.loads(result.stdout)
+
+        reply = sign_in("add")
         out["pn_account_add_hidden_prompt"] = (
             secret_set.returncode == 0 and PN_SECRET not in secret_set.stdout + secret_set.stderr
-            and url.get("url", "").startswith("https://www.pinterest.com/oauth/?client_id=1234567&")
             and reply.get("alias") == "main" and str(reply.get("account", "")).startswith("pna_")
             and reply.get("username") == "selftest.pinner" and reply.get("reloaded") is True
-            and PN_CODE not in added.stdout + added.stderr and PN_USER not in added.stdout
-            and "pina_" not in added.stdout and "pinr_" not in added.stdout
-        ) or f"rc={added.returncode} {added.stderr.strip()[-200:]}"  # fmt: skip
+        ) or "secret setup or account registration failed"  # fmt: skip
         listed = d.json("transport", "pinterest", "account", "list")["accounts"]
         out["pn_account_list"] = [(a["alias"], a["configured"], bool(a["account"]))
                                   for a in listed] == [("main", True, True)] or listed  # fmt: skip
@@ -697,19 +710,26 @@ def drive_pinterest(root: Path) -> dict[str, Any]:
         pin = call("board_pins", {"board": board}).get("items", [{}])[0].get("pin", "")
         call("pin_list", {})
         call("pin_get", {"pin": pin, "metrics": True})
-        call("pin_analytics", {"pin": pin, "start_date": "2026-10-01", "end_date": "2026-10-05",
-                               "metric_types": ["IMPRESSION", "SAVE"]})  # fmt: skip
-        call("account_analytics", {"start_date": "2026-10-01", "end_date": "2026-10-05"})
+        today = datetime.now(UTC).date()
+        dates = {
+            "start_date": (today - timedelta(days=5)).isoformat(),
+            "end_date": (today - timedelta(days=1)).isoformat(),
+        }
+        call("pin_analytics", {"pin": pin, **dates, "metric_types": ["IMPRESSION", "SAVE"]})
+        call("account_analytics", dates)
         call("publish_quota", {})
         image = {"board": board, "kind": "image", "url": "https://cdn.example.com/smoke.jpg",
                  "title": "Smoke", "description": "A smoke Pin", "link": "https://example.com/rug"}  # fmt: skip
-        digest = call("pin_preview", {"account": "main", **image}).get("preview_digest")
-        made = call("pin_create", image, preview_digest=digest)
+        image["description"] = r"A smoke Pin\n\nSecond paragraph."
+        preview = call("pin_preview", {"account": "main", **image})
+        made = call("pin_create", image, preview_digest=preview.get("preview_digest"))
         new_board = call("board_create", {"name": "Smoke board", "privacy": "PUBLIC"}).get("board")
         video = b"\x00\x00\x00 ftypmp42" + bytes(range(256)) * 200
         begun = call("comms_media_stage_begin", {"mime": "video/mp4", "size": len(video),
                                                  "sha256": hashlib.sha256(video).hexdigest()})  # fmt: skip
-        step = int(begun.get("chunk_max") or 1)
+        step = int(begun.get("chunk_max") or 0)
+        if step <= 0:
+            raise AssertionError("Pinterest video staging failed")
         for seq, start in enumerate(range(0, len(video), step)):
             call("comms_media_stage_chunk", {"upload": begun.get("upload"), "seq": seq,
                                              "data_b64": base64.b64encode(video[start : start + step]).decode()})  # fmt: skip
@@ -726,6 +746,8 @@ def drive_pinterest(root: Path) -> dict[str, Any]:
                        if "result" in b and b["result"] != "SUCCEEDED"}  # fmt: skip
         out["pn_tools_end_to_end"] = (
             not wrong and not bad_results and sorted(seen) == sorted(names) and len(names) == 18
+            and preview.get("description_paragraphs") == 2
+            and preview.get("untrusted_text") == "A smoke Pin\n\nSecond paragraph."
             and str(made.get("pin", "")).startswith("pnp_") and str(video_pin.get("pin", "")).startswith("pnp_")
             and status.get("status") == "succeeded"
         ) or {**wrong, **bad_results, "missing": sorted(set(names) - set(seen))}  # fmt: skip
@@ -748,10 +770,14 @@ def drive_pinterest(root: Path) -> dict[str, Any]:
             found == [{"alias": "main", "status": "OK", "codes": []}] and pn_codes == []
         ) or [found, pn_codes]  # fmt: skip
 
+        due = d.json("transport", "pinterest", "token", "refresh", "--due")
         refreshed = d.json("transport", "pinterest", "token", "refresh", "--alias", "main")
+        renewed = sign_in("reauth")
         out["pn_token_refresh"] = (
-            [r.get("refreshed") for r in refreshed["results"]] == [True]
+            due["results"] == [] and renewed.get("account") == reply["account"]
+            and [r.get("refreshed") for r in refreshed["results"]] == [True]
             and d.http(seed, "comms_pinterest_whoami", {})["isError"] is False
+            and d.http(seed, "comms_pinterest_board_get", {"board": board})["isError"] is False
         ) or refreshed  # fmt: skip
 
         out["pn_audit_verifies"] = d.json("audit", "verify", "--all")["ok"] is True

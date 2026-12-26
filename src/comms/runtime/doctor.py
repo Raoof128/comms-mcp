@@ -49,7 +49,8 @@ _PINTEREST_DETAIL = {  # proposed A50
     "PN_TOKEN_MISSING": "no active access token",
     "PN_TOKEN_EXPIRED": "the access token has expired (comms transport pinterest token refresh)",
     "PN_TOKEN_EXPIRING": "the access token expires within ten days (comms transport pinterest token refresh)",
-    "PN_REFRESH_EXPIRED": "the refresh token has expired: add the account again",
+    "PN_REFRESH_MISSING": "no active refresh token (comms transport pinterest account reauth)",
+    "PN_REFRESH_EXPIRED": "the refresh token has expired (comms transport pinterest account reauth)",
     "PN_REFRESH_EXPIRING": "the refresh token expires within ten days (comms transport pinterest token refresh)",
     "PN_APP_SECRET_MISSING": "no app secret (comms credential set pinterest-app-secret)",
 }
@@ -121,8 +122,12 @@ def _pinterest(paths: CommsPaths, conn: Any, now: datetime) -> list[Finding]:
         return []  # reported once, by the Instagram pass
     if settings is None:
         return []
+
+    def held(alias: str, which: int) -> bool:
+        return active_version(conn, pinterest_token_purposes(alias)[which]) is not None
+
     live = {
-        row.alias: (row, active_version(conn, pinterest_token_purposes(row.alias)[0]) is not None)
+        row.alias: (row, held(row.alias, 0), held(row.alias, 1))
         for row in pinterest_store.live_accounts(conn)
     }
     has_secret = active_version(conn, PINTEREST_APP_SECRET) is not None

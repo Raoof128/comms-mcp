@@ -46,7 +46,13 @@ from comms.runtime.operator.cutover import CUTOVER_PENDING
 from comms.runtime.paths import CommsPaths
 from comms.runtime.settings import SettingsError, load_settings
 from comms.runtime.state import CommsState, StateRefused, open_comms_state
-from comms.runtime.workers import DaemonStop, Workers, build_workers, startup_recovery
+from comms.runtime.workers import (
+    TOKEN_REFRESH_S,
+    DaemonStop,
+    Workers,
+    build_workers,
+    startup_recovery,
+)
 
 __all__ = ["CommsServer", "CommsStartRefused", "legacy_side"]
 
@@ -132,6 +138,7 @@ class CommsServer:
     _loop: asyncio.AbstractEventLoop | None = None
     _lanes: Lanes | None = None
     _operator: Handler | None = None
+    _refresh_after: float = 0.0
 
     def __repr__(self) -> str:
         return "CommsServer(<redacted>)"
@@ -223,18 +230,38 @@ class CommsServer:
                 return operator({"command": ["retention", "run"]})
 
         refresh_tokens = None
-        if operator is not None and adapters.instagram is not None:
+        renewing = [
+            name for name in ("instagram", "pinterest") if getattr(adapters, name) is not None
+        ]
+        if operator is not None and renewing:
 
-            def refresh_tokens() -> None:  # the handler `token refresh --due` reaches
-                command = ["transport", "instagram", "token", "refresh"]
-                for result in operator({"command": command, "due": True})["results"]:
-                    if not result["refreshed"]:  # the account's doctor names it; never a token
-                        _logger.warning("instagram_token_refresh_failed")
+            def refresh_tokens() -> None:
+                # Rotation rebuilds the workers synchronously. Reserve the next check first
+                # so even a short-lived grant cannot start a refresh/reload loop.
+                now = time.monotonic()
+                if now < self._refresh_after:
+                    return
+                self._refresh_after = now + TOKEN_REFRESH_S
+                for name in renewing:
+                    command = ["transport", name, "token", "refresh"]
+                    try:
+                        results = operator({"command": command, "due": True})["results"]
+                    except ValueError:  # e.g. missing app secret. Never log provider data.
+                        _logger.warning("%s_token_refresh_failed", name)
+                        continue
+                    if not all(r["refreshed"] for r in results):
+                        _logger.warning("%s_token_refresh_failed", name)
 
         workers: Workers = build_workers(
             self._state, adapters, self._lease, clock=_now, maintenance=maintenance,
-            refresh_tokens=refresh_tokens, lanes=self._lanes,
+            refresh_tokens=refresh_tokens, refresh_after=self._refresh_after, lanes=self._lanes,
         )  # fmt: skip
+        # Finished supervisors must not accumulate for the lifetime of the daemon.
+        self._tasks[:] = [
+            task
+            for task in self._tasks
+            if not task.done() or (not task.cancelled() and task.exception() is not None)
+        ]
         self._tasks.append(asyncio.create_task(self._supervise(workers, self._workers_stop)))
 
     async def _supervise(self, workers: Workers, generation: asyncio.Event) -> None:

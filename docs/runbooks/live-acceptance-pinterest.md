@@ -14,8 +14,8 @@ Spec: `docs/pinterest-spec-v0.1.md`, sections 2, 4, 11.
    (a page you control; the code arrives in its query string). Note the app id and secret.
 2. Describe the account in `comms.json` (no secret, no ids), for example
    `"pinterest": {"app_id": "<app id>", "redirect_uri": "https://…/pinterest/", "default": "test", "accounts": {"test": {"label": "Test", "writes": true, "sandbox": false}}}`.
-3. Store the app secret, then add the account. The secret and the authorization code are typed
-   at the hidden prompt, never piped, passed or put in a file:
+3. Enter the app secret and the full callback URL only at their respective hidden prompts in
+   a terminal. Keep both out of shell arguments, files, screenshots and the evidence record.
 
    ```bash
    comms credential set pinterest-app-secret
@@ -25,9 +25,12 @@ Spec: `docs/pinterest-spec-v0.1.md`, sections 2, 4, 11.
    comms transport pinterest doctor
    ```
 
-   `auth-url` prints the URL to open; after you approve the five scopes, copy the `code` from the
-   redirect and give it to `account add`, which exchanges it, proves the access token with
-   `GET /v5/user_account`, stages both tokens and records the `pna_`.
+   Open the URL from `auth-url`, approve the five scopes and paste the entire redirected
+   address into `account add` within 15 minutes. The daemon checks the configured destination
+   and the single-use state for this alias before exchanging the code. It verifies the account
+   with `GET /v5/user_account`, stores both tokens and records the `pna_`. Starting another
+   sign-in for that alias or restarting the daemon invalidates the previous link.
+   For an existing registration use [account reauth](provider-credential-rotation.md#pinterest-tokens).
 4. Describe the account for the conformance run, identifiers only, in a JSON file outside the
    repository: `{"pinterest": {"account": "test"}}`.
 
@@ -46,7 +49,7 @@ Run GP-1 first. If it fails, stop: Pinterest work waits for a ruling.
 
 | Gate | How | Expected | Fallback |
 |---|---|---|---|
-| GP-1 | `account add` with a real code, then `comms transport pinterest doctor` and `comms_pinterest_whoami` | the exchange answers both tokens; every call carries the token only in `Authorization: Bearer`; the doctor is `OK` | record the refusal and stop |
+| GP-1 | `auth-url test` then `account add test` with the full callback URL, then `comms transport pinterest doctor` and `comms_pinterest_whoami` | the exchange answers both tokens; authenticated API reads carry the token only in `Authorization: Bearer`; the doctor is `OK` | record the refusal and stop |
 | GP-2 | `comms transport pinterest token refresh --alias test` | a new access token; note whether a new refresh token came back (`refresh_token_rotated`) and the new expiries in `account list` | open question 1: rotate whatever comes back |
 | GP-3 | `comms_pinterest_board_create` (a test board), `comms_pinterest_pin_preview` then `comms_pinterest_pin_create` with one public `https` image you control, `comms_pinterest_pin_get`, `comms_pinterest_pin_update` (a new title), `comms_pinterest_pin_delete` | one Pin on the test board, read back by its `pnp_`, edited, then gone; `publish_quota` counts 1 | none inside D-P7: record |
 | GP-4 | stage a short `.mp4` under 16 MiB with `comms_media_stage_begin` and `comms_media_stage_chunk`, then `comms_pinterest_video_upload`, `comms_pinterest_media_status` until `succeeded`, then `pin_create` with `kind` `video` and a cover image URL | the upload host is under `amazonaws.com` (record the exact host); the Pin's `creative_type` reads `VIDEO` once processed | widen or narrow `UPLOAD_SUFFIXES` by ruling |

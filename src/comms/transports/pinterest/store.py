@@ -143,20 +143,20 @@ def set_expiry(
     ref: str,
     *,
     now: datetime,
-    access_lifetime: timedelta,
+    access_lifetime: timedelta | None,
     refresh_lifetime: timedelta | None,
 ) -> None:
-    """In the caller's audited transaction: the refreshed tokens' lifetimes from now (the
-    refresh token's only when Pinterest answered a new one)."""
+    """In the caller's audited transaction: a new token's lifetime from now; ``None`` for a
+    token that did not change, whose expiry stays."""
+
+    def ends(lifetime: timedelta | None) -> str | None:
+        return None if lifetime is None else timeutil.iso(now + lifetime)
+
     conn.execute(
-        "UPDATE pinterest_accounts SET obtained_at = ?, access_expires_at = ?,"
+        "UPDATE pinterest_accounts SET obtained_at = ?,"
+        " access_expires_at = coalesce(?, access_expires_at),"
         " refresh_expires_at = coalesce(?, refresh_expires_at) WHERE ref = ?",
-        (
-            timeutil.iso(now),
-            timeutil.iso(now + access_lifetime),
-            None if refresh_lifetime is None else timeutil.iso(now + refresh_lifetime),
-            ref,
-        ),
+        (timeutil.iso(now), ends(access_lifetime), ends(refresh_lifetime), ref),
     )
 
 

@@ -20,6 +20,7 @@ from typing import Any
 from comms.core.errors import CommsError
 from comms.core.providers.protocols import ProviderTarget
 from comms.transports.pinterest import store
+from comms.transports.pinterest.classify import read_refusal
 from comms.transports.pinterest.config import AccountPolicy, PinterestSettings
 from comms.transports.pinterest.http import GraphTransportError, PinterestApi
 
@@ -46,6 +47,12 @@ class AccountRuntime:
 def read_identity(api: PinterestApi) -> tuple[str, str]:
     """``(user_id, username)`` from ``/user_account``; ``CommsError`` when Pinterest does not
     answer one."""
+    _, user_id, username = _read_profile(api)
+    return user_id, username
+
+
+def _read_profile(api: PinterestApi) -> tuple[Mapping[str, Any], str, str]:
+    """Read the profile and identity from the same response."""
     try:
         response = api.me()
     except GraphTransportError:
@@ -56,10 +63,10 @@ def read_identity(api: PinterestApi) -> tuple[str, str]:
         user_id = str(user_id)
     if response.http_status == 200 and isinstance(user_id, str) and _USER_ID.match(user_id):
         name = username if isinstance(username, str) and _USERNAME.match(username) else ""
-        return user_id, name
-    if response.http_status in (401, 403):
-        raise CommsError("NOT_AUTHORIZED")
-    raise CommsError("PROVIDER_UNAVAILABLE")
+        return body, user_id, name
+    refusal = read_refusal(response)
+    known = refusal in ("NOT_AUTHORIZED", "RATE_LIMITED")
+    raise CommsError(refusal if known else "PROVIDER_UNAVAILABLE")
 
 
 class PinterestAccounts:
@@ -92,7 +99,8 @@ class PinterestAccounts:
         return self._by_ref.get(ref)
 
     def blocked(self, alias: str) -> bool:
-        return alias in self._blocked
+        with self._lock:
+            return alias in self._blocked
 
     def resolve(self, alias: object, *, for_write: bool) -> AccountRuntime:
         """The account a call names. A read may fall back to ``pinterest.default``; a write
@@ -110,22 +118,38 @@ class PinterestAccounts:
             raise CommsError("NOT_CONFIGURED")
         return runtime
 
-    def username(self, runtime: AccountRuntime) -> str:
-        """The live username, checking the identity once per daemon lifetime (4.5)."""
+    def username(self, runtime: AccountRuntime, *, fresh: bool = False) -> str:
+        """The live username, checking the identity once per daemon lifetime (4.5), or now
+        when ``fresh``."""
+        if not fresh:
+            with self._lock:
+                known = self._checked.get(runtime.alias)
+                if known is not None:
+                    return known
+        return self.profile(runtime)[1]
+
+    def profile(self, runtime: AccountRuntime) -> tuple[Mapping[str, Any], str]:
+        """Only release profile data after checking the returned account id."""
         with self._lock:
             if runtime.alias in self._blocked:
                 raise CommsError("IDENTITY_MISMATCH")
-            known = self._checked.get(runtime.alias)
-        if known is not None:
-            return known
-        user_id, username = read_identity(runtime.api)
+        try:
+            body, user_id, username = _read_profile(runtime.api)
+        except CommsError as refused:
+            if refused.code == "NOT_AUTHORIZED":
+                # A revoked token must prove itself again before a cached read or write.
+                with self._lock:
+                    self._checked.pop(runtime.alias, None)
+            raise
         with self._lock:
-            if user_id != runtime.user_id:
+            # A second probe may have blocked this account while the first waited on I/O.
+            if runtime.alias in self._blocked or user_id != runtime.user_id:
                 self._blocked.add(runtime.alias)
+                self._checked.pop(runtime.alias, None)
                 raise CommsError("IDENTITY_MISMATCH")
             self._checked[runtime.alias] = username
         store.mark_identity_checked(self._conn, runtime.ref, now=self._clock())
-        return username
+        return body, username
 
     def close(self) -> None:
         for runtime in self._by_alias.values():

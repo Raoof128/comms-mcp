@@ -56,6 +56,17 @@ def test_token_only_in_authorization_header_and_every_path_is_v5():
     assert TOKEN not in fake.sent()
 
 
+def test_unreadable_nested_response_is_classified_without_exposing_the_body():
+    def nested(_request):
+        return httpx.Response(200, content=b"[" * 5000 + b"0" + b"]" * 5000)
+
+    api, _ = _api(transport=httpx.MockTransport(nested))
+    try:
+        assert api.me().envelope is None
+    finally:
+        api.close()
+
+
 def test_the_rate_limit_headers_are_kept_as_numbers():
     api, _fake = _api()
     api.me()

@@ -49,7 +49,7 @@ PROMPTED = {
     "comms_pinterest_pin_create",
     "comms_pinterest_pin_delete",
 }
-CATALOG_DIGEST = "29a48dd20de1c3b5"  # a prefix of the pin (R-CAT2)
+CATALOG_DIGEST = "38c9fa848a0a5433"  # a prefix of the pin (R-PN4)
 
 
 def test_the_18_tools_in_order_and_the_catalog_digest():
@@ -101,8 +101,8 @@ def test_actor_contracts_prefixes_enums_purposes_and_schema():
     assert "pinterest" in _TRANSPORT["enum"]
     assert MIGRATIONS[-1].version == 12
     assert "pinterest-app-secret" in PURPOSES
-    assert purpose_of("pinterest-access-token.sarabi") is not None
-    assert purpose_of("pinterest-refresh-token.sarabi") is not None
+    assert purpose_of("pinterest-access-token.studio") is not None
+    assert purpose_of("pinterest-refresh-token.studio") is not None
     only = {C.BOARD_LIST, C.BOARD_GET, C.BOARD_CREATE, C.PIN_LIST, C.PIN_GET, C.PIN_CREATE,
             C.PIN_UPDATE, C.PIN_DELETE, C.MEDIA_STATUS_READ}  # fmt: skip
     assert {c for c in C if SUPPORT[c] == ("pinterest",)} == only

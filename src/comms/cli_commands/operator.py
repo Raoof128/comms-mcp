@@ -80,14 +80,16 @@ OPERATOR_COMMANDS: Mapping[tuple[str, ...], Sequence[Arg]] = {
         ("--due", "switch"),
     ),
     ("transport", "instagram", "doctor"): (),
-    # proposed A50: Pinterest accounts; the OAuth code is typed at the hidden prompt
+    # proposed A50: Pinterest accounts; the redirect address is typed at the hidden prompt
     ("transport", "pinterest", "auth-url"): (("alias", "positional"),),
     ("transport", "pinterest", "account", "add"): (("alias", "positional"),),
+    ("transport", "pinterest", "account", "reauth"): (("alias", "positional"),),
     ("transport", "pinterest", "account", "list"): (),
     ("transport", "pinterest", "account", "remove"): (("alias", "positional"),),
     ("transport", "pinterest", "token", "refresh"): (
         ("--alias", "optional"),
         ("--all", "switch"),
+        ("--due", "switch"),
     ),
     ("transport", "pinterest", "doctor"): (),
 }
@@ -111,7 +113,8 @@ _VALUE_FROM_STDIN = frozenset(
         ("credential", "rotate"),
         ("transport", "instagram", "account", "add"),
         ("transport", "instagram", "account", "reauth"),
-        ("transport", "pinterest", "account", "add"),  # proposed A50: the OAuth code
+        ("transport", "pinterest", "account", "add"),  # proposed A50: the redirect address
+        ("transport", "pinterest", "account", "reauth"),
     }
 )
 

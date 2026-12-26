@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -231,3 +232,57 @@ def test_tokens_near_expiry_are_refreshed_by_a_loop_only_when_there_are_any(conn
     refresh = Script()
     loop = loops(refresh)["token_refresh"]
     assert (loop.step, loop.every, loop.lane) == (refresh, 21_600.0, "exclusive")
+
+
+async def test_refresh_deadline_survives_synchronous_adapter_reload(conn, tmp_path, caplog):
+    """A short grant is still due when rotation starts replacement workers."""
+    from comms.runtime.serve import CommsServer
+
+    server = CommsServer(tmp_path, Held(), asyncio.Event())
+    server._state = SimpleNamespace(conn=conn)
+    adapters = SimpleNamespace(
+        instagram=object(), pinterest=object(), delivery={}, poller=None, worker=None, relay=None
+    )
+    calls = []
+    generations = []
+
+    async def supervise(workers, stop):
+        refresh = next(loop for loop in workers.loops if loop.name == "token_refresh")
+        generations.append(refresh)
+        await workers._run(refresh, stop)
+
+    def operator(args):
+        name = args["command"][1]
+        assert args == {"command": ["transport", name, "token", "refresh"], "due": True}
+        calls.append(name)
+        if name == "instagram":
+            raise ValueError("private error")
+        if len(calls) == 2:
+            server._start_workers(adapters)
+        return {"results": [{"refreshed": True}]}
+
+    server._operator = operator
+    server._supervise = supervise
+    server._start_workers(adapters)
+    try:
+        for _ in range(100):
+            if len(generations) >= 2:
+                break
+            await asyncio.sleep(0.01)
+        assert calls == ["instagram", "pinterest"]
+        assert "instagram_token_refresh_failed" in caplog.text
+        assert "private error" not in caplog.text
+        assert len(generations) == 2
+        assert generations[1].not_before == server._refresh_after > time.monotonic()
+        assert not is_degraded(conn)
+    finally:
+        server._workers_stop.set()
+        await asyncio.wait_for(asyncio.gather(*server._tasks), 2)
+
+
+async def test_deferred_refresh_runs_after_the_deadline(conn):
+    refresh = Script()
+    loop = Loop("token_refresh", refresh, 60, True, not_before=time.monotonic() + 0.05)
+    workers = Workers(conn, (loop,), clock=lambda: NOW)
+    await _run_until(workers, lambda: refresh.calls)
+    assert refresh.calls == 1 and time.monotonic() >= loop.not_before

@@ -341,18 +341,18 @@
     "comms_pinterest_board_list": "b89d99700441c8e23cc18e286d87325e7a08572a0b0462003c8206e2a3067c0b",
     "comms_pinterest_board_get": "6fb410c7bb7c29ce59c3fffcf5775e00c4d626c410c9753d84a147c229612480",
     "comms_pinterest_board_pins": "8127084ef5abf9ad8848688faac2dd37a7b04d28f8dcd2494ba4440b404d20a3",
-    "comms_pinterest_pin_list": "68a299c11f3ae3187b46a4c245e2217fff1ae57585f24547383e9c1f3c9f276c",
+    "comms_pinterest_pin_list": "781823d0708db08c9a8a8ece3be27bd17cf0db5deef871cd78307480a8ee8c4e",
     "comms_pinterest_pin_get": "dbcd673f2b987d72802869e982ff79e519f193cd056178334b4b0e0c75c8ed8e",
     "comms_pinterest_pin_analytics": "7c88cfec92d997d7a64264d97d2d262f5f21d47263c5ee72c2c040cd00488128",
     "comms_pinterest_account_analytics": "a1ebf4e033ab55ff43dacef9a54f16d47d183e88266405a289b591e21961928c",
     "comms_pinterest_media_status": "43b203af3c71b4764e954d717bd76483adb5f7604d7512309e8d2aa3938cc065",
-    "comms_pinterest_publish_quota": "df67297caf2dcb9b8b3b5d6b02c0c325be5713b4bbd2be86e69d09ddc27d9d43",
-    "comms_pinterest_pin_preview": "9947e83b25df8cf39eac7e5440c86c7cd5a46a9cff6be58d71ca0d04fa23a84c",
-    "comms_pinterest_board_create": "420e23d3f754dc5d60a13f80b8262e04333825f267f22f82bb7c873467a7f412",
+    "comms_pinterest_publish_quota": "97677e4d5aaac9b8d346d8a513d73d42be5cdf19402d04ab3fc3a35929599288",
+    "comms_pinterest_pin_preview": "c5590e5a68ab4b38abc282f312238ee0fec8dd9f1396b73dc67ab512eb07f189",
+    "comms_pinterest_board_create": "7063b63cee09c917a022bd9f9ec63cddf4f41f0b59624f00679994ec2422dd59",
     "comms_pinterest_video_upload": "57d013d86673ac6ee3a2d6b324f1e7f175c59404246218f4cc7296658041c3a6",
-    "comms_pinterest_pin_create": "580713f3e510e7b93a994f25e54e3ec75d3eec4f3bcd89cc363ccd6cdf95de17",
-    "comms_pinterest_pin_update": "644276674fd029e0789b77515dcd5eb8264b42c7faf29af2926df57cd8abf23f",
+    "comms_pinterest_pin_create": "17b014e327f7545579716ac2814a1264cd845bb1a36658b50b8cbe20a8b9753c",
+    "comms_pinterest_pin_update": "1682c2fef35ebde421906c35df51e3b87307ac7d42101ea17c64d71ce8810017",
     "comms_pinterest_pin_delete": "f07910ac7977ea104f0a689ba1cce7b895da46115c35f71d12a3fad980a24db4"
   },
-  "catalog": "29a48dd20de1c3b5915462c948e5c64ace4710b117bf081684e3dafc6aed68f8"
+  "catalog": "38c9fa848a0a5433040523fe7c4e02be4a6e8b5023ddf4a3e0282304f071dc28"
 }

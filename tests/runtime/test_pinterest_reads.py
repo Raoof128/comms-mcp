@@ -54,7 +54,7 @@ def _pin(i, board=BOARD_ID):
     return {"id": i, "board_id": board, "created_at": "2026-10-02T11:00:00", "creative_type": "REGULAR",
             "media": {"media_type": "image", "images": {"150x150": {"url": "https://i.pinimg.com/x.jpg"}}},
             "is_owner": True, "has_been_promoted": False, "title": TITLE, "description": DESCRIPTION,
-            "link": "https://sarabi.example/rug", "alt_text": "a rug", "board_owner": {"username": USERNAME},
+            "link": "https://studio.example/rug", "alt_text": "a rug", "board_owner": {"username": USERNAME},
             "pin_metrics": {"90d": {"pin_click": 7, "impression": 2}, "lifetime_metrics": {"save": 3, "comment": 0}}}  # fmt: skip
 
 
@@ -75,11 +75,11 @@ def test_whoami_and_profile(world):
     world["fake"].route("GET", "/v5/user_account", 200, {
         "id": USER_ID, "username": USERNAME, "account_type": "BUSINESS", "board_count": 4,
         "pin_count": 40, "follower_count": 10, "following_count": 2, "monthly_views": 163,
-        "business_name": "Sarabi's Fine Rugs", "website_url": "https://sarabi.example"})  # fmt: skip
+        "business_name": "Example Studio", "website_url": "https://studio.example"})  # fmt: skip
     profile = _valid("profile_get", world["service"].profile({}))
     assert (
         profile["monthly_views"] == 163
-        and profile["untrusted"]["business_name"] == "Sarabi's Fine Rugs"
+        and profile["untrusted"]["business_name"] == "Example Studio"
     )
     assert USER_ID not in json.dumps(profile)
 
@@ -94,6 +94,35 @@ def test_an_identity_mismatch_blocks_every_read(world):
             call()
         assert refused.value.code == "IDENTITY_MISMATCH"
     assert all(r.url.path == "/v5/user_account" for r in world["fake"].requests)
+
+
+def test_profile_checks_the_same_response_it_returns_even_after_a_cached_read(world):
+    service, fake = world["service"], world["fake"]
+    assert service.profile({})["untrusted"]["username"] == USERNAME
+    assert [r.url.path for r in fake.requests] == ["/v5/user_account"]
+    fake.user_id[TOKEN] = OTHER_USER_ID
+    with pytest.raises(CommsError) as mismatch:
+        service.profile({})
+    assert mismatch.value.code == "IDENTITY_MISMATCH"
+    with pytest.raises(CommsError) as blocked:
+        service.pin_list(CLIENT, {})
+    assert blocked.value.code == "IDENTITY_MISMATCH"
+    assert [r.url.path for r in fake.requests] == ["/v5/user_account"] * 2
+
+
+def test_detail_reads_require_the_requested_provider_id(world):
+    service, fake = world["service"], world["fake"]
+    for kind, ident, item, wrong in (
+        ("pin", PIN_ID, _pin(PIN_ID), _pin(PIN_2)),
+        ("board", BOARD_ID, _board(BOARD_ID), _board(BOARD_2)),
+    ):
+        path = f"/v5/{kind}s"
+        fake.route("GET", path, 200, {"items": [item]})
+        ref = getattr(service, f"{kind}_list")(CLIENT, {})["items"][0][kind]
+        fake.route("GET", f"{path}/{ident}", 200, wrong)
+        with pytest.raises(CommsError) as mismatch:
+            getattr(service, f"{kind}_get")({kind: ref})
+        assert mismatch.value.code == "PROVIDER_UNAVAILABLE"
 
 
 def test_board_list_pages_by_bookmark_with_client_bound_cursors(world):
