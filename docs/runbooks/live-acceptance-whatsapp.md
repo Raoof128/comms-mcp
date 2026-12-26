@@ -27,7 +27,11 @@ COMMS_LIVE_ACCOUNTS=/path/outside/repo/accounts.json \
   uv run pytest tests/conformance/test_live_acceptance.py --run-live-acceptance -q -s
 ```
 
-## What the run covers (P §85)
+The current runner reports `NOT_CONFIGURED` for WhatsApp and webhooks even with an
+accounts file. Run the checks below manually and record each result separately.
+A skipped case leaves the corresponding check open.
+
+## Manual checks (P §85)
 
 | Check | Expected |
 |---|---|
@@ -41,9 +45,8 @@ COMMS_LIVE_ACCOUNTS=/path/outside/repo/accounts.json \
 | template lookup | the template list feeds the catalogue with the frozen version |
 | groups (optional) | only when discovery reports the account group-capable; otherwise every group operation reports `PROVIDER_UNSUPPORTED` or `ACCOUNT_INELIGIBLE`, which is itself the expected result |
 
-The Groups API endpoint shapes in `cloud/groups.py` are confirmed by this run; until then they
-are unverified. Until the accounts description names an adapter, its cases report
-`NOT_CONFIGURED`.
+The Groups API endpoint shapes in `cloud/groups.py` remain unverified until the owner
+confirms them on an eligible account.
 
 ## Afterwards
 

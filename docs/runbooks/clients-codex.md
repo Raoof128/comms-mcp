@@ -40,7 +40,7 @@ filled, into `docs/verification/comms-v0.3-acceptance/<date>-codex.md` (D39).
 | Catalog digest the client saw | PENDING OWNER |
 | Catalog digest of the artifact | PENDING OWNER |
 | Auth | local stdio proxy with a `cml1` lease (`comms mcp --stdio`) |
-| Visible tools (count; every catalog tool listed? 130 since A47) | PENDING OWNER |
+| Visible tools out of 175 and any missing names | PENDING OWNER |
 | A read: `comms_group_list`, then `comms_context_recent` on a disposable group | PENDING OWNER |
 | A write: `comms_message_send` from the bot into the disposable group | PENDING OWNER |
 | A destructive call: `comms_message_delete` of that message (the client must mark it destructive and confirm) | PENDING OWNER |

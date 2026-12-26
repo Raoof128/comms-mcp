@@ -2,10 +2,15 @@
 
 Owner-run. Nothing here touches a provider until the credential steps.
 
-The steps below are the service-account install. To run under your own user instead (this Mac
-since 2026-09-27), skip step 1 and give every command the same directories:
-`comms daemon --state-dir <state> --runtime-dir <run>`, and `TELEGRAM_MCP_RUNTIME_DIR=<run>` (plus
-`TELEGRAM_MCP_STATE_DIR=<state>` for the local commands) for the rest. Keep both directories 0700.
+For a service-account installation, leave the environment defaults in place and start at
+step 1. For an on-demand daemon under your own macOS account, skip step 1. Keep the state
+and runtime directories at mode 0700. For this second setup only, set these variables
+in each shell, adjusting both paths if you use a different location.
+
+```bash
+export TELEGRAM_MCP_STATE_DIR="$HOME/Library/Application Support/comms/state"
+export TELEGRAM_MCP_RUNTIME_DIR="$HOME/Library/Application Support/comms/run"
+```
 
 1. Create the service accounts and the runtime paths. Both installers are idempotent; read the plan first.
 
@@ -20,12 +25,17 @@ since 2026-09-27), skip step 1 and give every command the same directories:
    comms keys provision
    ```
 
-3. Start the daemon, run the cutover (on a fresh install it seals the empty legacy chain and
-   opens the comms chain; until it completes, the daemon serves reads and holds every write),
-   then check it.
+3. Start the daemon in one terminal and run the remaining commands in another. On a fresh
+   install, cutover seals the empty legacy chain and opens the comms chain. Until it
+   completes, the daemon serves reads and holds every write.
 
    ```bash
    comms daemon
+   ```
+
+   In the second terminal, run the cutover and check the installation.
+
+   ```bash
    comms cutover run
    comms keys list
    comms doctor
@@ -54,16 +64,21 @@ since 2026-09-27), skip step 1 and give every command the same directories:
    WhatsApp needs `meta.phone_number_id` and `meta.waba_id` in `comms.json` before
    `meta-access-token` can be proved. For Meta's webhooks, see `whatsapp-relay.md`.
 
-   Instagram (proposed A49) is per account: describe each in `comms.json` under
-   `instagram.accounts` (alias, label, `writes`, `dms`; no token and no ids), then add it. The
-   dashboard token is typed at the hidden prompt and proved with `GET /me` before it is active.
-   Tokens last 60 days: refresh them before `comms doctor` reports `IG_TOKEN_EXPIRING`.
+   For Instagram (proposed A49), configure each alias under `instagram.accounts` in
+   `comms.json` with its label, `writes` and `dms`. Keep tokens and Instagram IDs out of this file.
+   Enter the dashboard token at the hidden prompt. The daemon checks it with `GET /me`
+   before activation.
 
    ```bash
    comms transport instagram account add main
    comms transport instagram doctor
-   comms transport instagram token refresh --all
+   comms transport instagram token refresh --due
    ```
+
+   The daemon checks every six hours while running. `--due` runs the same check manually.
+   It skips a new token until it is at least 24 hours old and within 14 days of expiry.
+   For an expired token, use [account reauth](provider-credential-rotation.md#instagram-tokens)
+   to keep the existing account references and ledger.
 
    Pinterest (proposed A50) is per account too: describe the app (`app_id`, `redirect_uri`) and
    each account in `comms.json` under `pinterest` (alias, label, `writes`, `sandbox`; no secret
@@ -88,4 +103,25 @@ since 2026-09-27), skip step 1 and give every command the same directories:
    comms client add --name claude-code --helper-path ~/.config/comms/claude-code.seed
    ```
 
-`comms doctor` must report no finding except `CREDENTIAL_NOT_CONFIGURED` for providers you do not use (and `IG_TOKEN_EXPIRING`, a warning), and `"ok": true`. A Meta webhook secret reads `CREDENTIAL_UNCONFIRMED` until Meta has used it once (R-E6).
+## Check the installation
+
+Run `comms doctor` again. The offline check can return `ok` set to `true` with
+`CREDENTIAL_NOT_CONFIGURED` or the expiry warnings `IG_TOKEN_EXPIRING`, `PN_TOKEN_EXPIRING`
+and `PN_REFRESH_EXPIRING`. Check that any missing credential belongs to an unused provider
+and [renew expiring tokens](provider-credential-rotation.md). A Meta webhook secret reads
+`CREDENTIAL_UNCONFIRMED` until Meta uses it once (R-E6).
+
+## Optional startup at login
+
+Skip this section to keep the daemon on demand. The macOS LaunchAgent uses the exact
+per-user paths above and the checkout's `.venv/bin/comms`. After provisioning, review
+the plan and stop any manually started daemon before installing the agent.
+
+```bash
+scripts/install_launch_agent.sh --dry-run
+scripts/install_launch_agent.sh
+```
+
+Installation starts the daemon and configures it to restart after a crash. Before running
+the full test suite, [stop the agent](uninstall.md#stop-the-optional-launchagent) to free
+the ports it uses.

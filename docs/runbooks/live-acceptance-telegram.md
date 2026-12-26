@@ -27,7 +27,11 @@ COMMS_LIVE_ACCOUNTS=/path/outside/repo/accounts.json \
   uv run pytest tests/conformance/test_live_acceptance.py --run-live-acceptance -q -s
 ```
 
-## What the run covers (P §84)
+The current runner reports `NOT_CONFIGURED` for Telegram even with an accounts file.
+Run the checks below manually and record each result separately. A skipped case leaves
+the corresponding check open.
+
+## Manual checks (P §84)
 
 Only operations legitimately available to the test actor are expected to pass; a refusal the
 actor's rights explain is a correct result.
@@ -44,9 +48,22 @@ actor's rights explain is a correct result.
 | topic operations | forum only | forum only |
 | message edit/delete | own messages | own messages |
 
-Until the accounts description names an adapter, its cases report `NOT_CONFIGURED`. The case
-bodies against real accounts are filled in at the first owner-run session; the evidence file of
-that session is the proof.
+## Message options in a disposable forum
+
+Use a topic reference for the same actor and forum as the send. The user account can
+select a non-General topic with `comms_group_topic_list`. A bot with topic management
+rights can use the `top_` reference returned by `comms_group_topic_create` in the test
+forum. The Bot API cannot list topics.
+
+Call `comms_message_send` with the forum's group ref, the
+`top_` ref as `topic`, an explicit `actor` (`telegram_bot` or `telegram_user`) and a fresh
+`request_id`. Set `format` to `html`, `silent` to `true` and `link_preview` to `false`.
+Include bold text and a test link. Check the sender, topic, formatting, absence of a
+preview and silent delivery on the receiving test account.
+
+Reply in the same topic with `comms_message_reply`. Edit the original as its sender
+using `comms_message_edit`, omitting `topic` and `silent`. Use a fresh `request_id` for
+each distinct write.
 
 ## Afterwards
 

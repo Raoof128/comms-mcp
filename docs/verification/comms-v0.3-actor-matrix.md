@@ -40,6 +40,11 @@ MTProto rows cover both a basic group (`messages.*`) and a supergroup or channel
 
 ## Messages
 
+Both Telegram actors accept `format`, `silent`, `link_preview` and `topic` on sends
+and replies. Edits accept `format` and `link_preview`. Media sends accept `format`,
+`silent` and `topic`. The `truncated` flag on `comms_context_around_message` and
+`comms_message_context` tells the caller when a limit cut the window short (R-CAT1, R-CAT2).
+
 | Tool | telegram_bot | telegram_user | whatsapp_cloud |
 |---|---|---|---|
 | `comms_message_send` | A done [message.send]: `sendMessage` | A done [message.send]: `messages.sendMessage` | A done [group.message.send]: `POST /{phone}/messages` (`recipient_type: group`; G8) |
@@ -123,7 +128,7 @@ MTProto rows cover both a basic group (`messages.*`) and a supergroup or channel
 
 ## Instagram (proposed A49)
 
-The Instagram API with Instagram Login (`graph.instagram.com`, `docs/instagram-spec-v0.6.md`). One actor, `instagram`, addressed by account (`iga_`), never by group, so these rows have their own column and the group actors have none here. Each row is proved by `tests/runtime/test_instagram_reads.py` (IG-2), `tests/runtime/test_instagram_writes.py` (IG-3) and `tests/runtime/test_instagram_publish.py` (IG-4).
+The Instagram API with Instagram Login (`graph.instagram.com`, `docs/instagram-spec-v0.6.md`). One actor, `instagram`, addressed by account (`iga_`), never by group, so these rows have their own column and the group actors have none here. Each row is proved by `tests/runtime/test_instagram_reads.py` (IG-2), `tests/runtime/test_instagram_writes.py` (IG-3) and `tests/runtime/test_instagram_publish.py` (IG-4). The Story and December cases also use `tests/runtime/test_instagram_stories.py`, `tests/runtime/test_instagram_sweep.py` and `tests/runtime/test_instagram_polish.py`.
 
 | Tool | instagram |
 |---|---|
@@ -151,7 +156,7 @@ The Instagram API with Instagram Login (`graph.instagram.com`, `docs/instagram-s
 
 ## Pinterest (proposed A50)
 
-Pinterest REST API v5 (`api.pinterest.com`, `docs/pinterest-spec-v0.1.md`). One actor, `pinterest`, addressed by account (`pna_`), never by group, so these rows have their own column. Each row is proved by `tests/runtime/test_pinterest_reads.py` and `tests/runtime/test_pinterest_writes.py`.
+Pinterest REST API v5 (`api.pinterest.com`, `docs/pinterest-spec-v0.1.md`). One actor, `pinterest`, addressed by account (`pna_`), never by group, so these rows have their own column. Coverage includes `tests/runtime/test_pinterest_reads.py`, `tests/runtime/test_pinterest_writes.py` and `tests/runtime/test_pinterest_audit.py`.
 
 | Tool | pinterest |
 |---|---|
@@ -162,9 +167,9 @@ Pinterest REST API v5 (`api.pinterest.com`, `docs/pinterest-spec-v0.1.md`). One 
 | `comms_pinterest_pin_get` | A done [pin.get]: `GET /v5/pins/{pin_id}` |
 | `comms_pinterest_pin_analytics` / `comms_pinterest_account_analytics` | A done [insights.read]: `GET /v5/pins/{pin_id}/analytics`, `GET /v5/user_account/analytics` |
 | `comms_pinterest_media_status` | A done [media.status_read]: `GET /v5/media/{media_id}` |
-| `comms_pinterest_publish_quota` / `comms_pinterest_pin_preview` | A done [publishing.quota_read]: the local publication ledger (a video's `GET /v5/media/{media_id}` for the preview) |
+| `comms_pinterest_publish_quota` / `comms_pinterest_pin_preview` | A done [publishing.quota_read]: the rolling 24-hour budget counts successful and uncertain creates plus in-flight reservations for this account. A video preview also checks `GET /v5/media/{media_id}` |
 | `comms_pinterest_board_create` | A done [board.create]: `POST /v5/boards` |
-| `comms_pinterest_video_upload` | A done [media.upload]: `POST /v5/media`, then one multipart POST to the signed upload URL |
+| `comms_pinterest_video_upload` | A done [media.upload]: `POST /v5/media`, then one multipart POST to the signed upload URL. After an ambiguous response, check `GET /v5/media/{media_id}` once without repeating the upload |
 | `comms_pinterest_pin_create` | A done [pin.create]: (`GET /v5/media/{media_id}` for a video,) `POST /v5/pins` (a `pnp_` and a publication row) |
 | `comms_pinterest_pin_update` | A done [pin.update]: `PATCH /v5/pins/{pin_id}` |
 | `comms_pinterest_pin_delete` | A done [pin.delete]: `DELETE /v5/pins/{pin_id}` |

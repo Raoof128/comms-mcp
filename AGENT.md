@@ -1600,3 +1600,11 @@ Follow the user's engineering lifecycle: design/security analysis, implementatio
 - **Files changed** — `src/comms/runtime/workers.py`, `src/comms/core/delivery/engine.py`, `tests/runtime/test_workers.py`, `tests/core/test_engine.py`, `AGENT.md` and `CHANGELOG.md`.
 - **Verification** — Reproduced the queued step and premature skip before the fixes. All 31 worker, lane and reload tests and 27 engine and integrity tests passed after the fixes, including resumption after audit repair.
 - **Follow-ups** — Run the complete suite and installed-binary smoke checks on the pushed revision before merge.
+
+### 2026-12-26 (Australia/Sydney), full verification and operator documentation
+**Raouf:**
+- **Scope** — Verified the pushed code at `02fbecb` on `comms-audit-fixes` against `main` at `ff334cd`. This follow-up changes documentation only.
+- **Summary** — Reconciled both proposed specifications and the client instructions with the 175-tool catalog. Documented credential renewal, Telegram topic refs, audit pauses and optional startup at login. Separated local test results from earlier provider sessions and the open owner checks.
+- **Files changed** — `README.md`, `CLAUDE.md`, both proposed actor specifications, ten runbooks covering installation, removal, audit recovery, three clients and four providers, the v0.3 verification record, actor matrix, rulings R-TG8 and R-CAT3, `AGENT.md` and `CHANGELOG.md`.
+- **Verification** — 6,350 passed in one run with three installed-service checks and the Telegram Test DC case skipped. All 127 installed-binary smoke checks, 57 formal tests, 450 WhatsVault tests and 15 relay tests passed. The initial isolated relay checkout omitted the shared signature fixture. The full check passed after including it. Locked sync, 23 contracts, lint, format, type and build checks passed. Verified the source archive, wheel and all 175 tool records through the restarted daemon. All 317 focused documentation and contract checks passed. See `docs/verification/comms-v0.3.md`.
+- **Follow-ups** — The live conformance cases currently skip even with accounts described. Owner checks, R-IG0 and R-PN0 remain open. No live messages or publications were sent. The unchanged relay toolchain has 12 development dependency findings and zero production findings. Update it separately.

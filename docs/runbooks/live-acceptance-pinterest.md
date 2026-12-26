@@ -1,10 +1,10 @@
 # Live acceptance: Pinterest (proposed A50)
 
 Owner-run, on a Pinterest **business** account you own, with writes only to a test board you are
-happy to delete in the Pinterest app. Under Trial access every Pin and board the API creates is
-visible only to you, so a test under Trial disturbs nothing public. The results are evidence,
-never a gate: the conformance run writes `docs/verification/live-acceptance/<date>.json`, and the
-gate table below is pasted, filled, into `docs/verification/live-acceptance/<date>-pinterest.md`.
+happy to delete in the Pinterest app. Use material safe for public view. Boards default to
+`PUBLIC` and GP-6 checks Trial visibility. The conformance run writes evidence to
+`docs/verification/live-acceptance/<date>.json`. Copy the completed gate table to
+`docs/verification/live-acceptance/<date>-pinterest.md`.
 Spec: `docs/pinterest-spec-v0.1.md`, sections 2, 4, 11.
 
 ## Prepare, once
@@ -41,7 +41,9 @@ COMMS_LIVE_ACCOUNTS=/path/outside/repo/accounts.json \
   uv run pytest tests/conformance/test_live_acceptance.py --run-live-acceptance -q -s
 ```
 
-Until the accounts description names an adapter, its cases report `NOT_CONFIGURED`.
+The current runner reports `NOT_CONFIGURED` for Pinterest even with an accounts file.
+Run the checks below manually and record each result separately. A skipped case leaves
+the corresponding check open.
 
 ## The live gates
 
